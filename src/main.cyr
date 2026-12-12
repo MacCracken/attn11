@@ -132,7 +132,7 @@ fn CFG_ATTN_BIAS(): i64 { return 1; }                                 # Q/K/V/O 
 fn CFG_DROPOUT(): i64 { return f64_from(0); }                         # residual dropout (off; tiny corpus)
 
 # Kept in sync with the VERSION file (CI's docs job gates the match).
-fn CFG_VERSION(): i64 { return "1.17.1"; }
+fn CFG_VERSION(): i64 { return "1.18.0"; }
 
 # print the --help flag reference; returns 0 (every caller then exits)
 fn usage(): i64 {
@@ -182,6 +182,10 @@ fn usage(): i64 {
     puts("  --stream-corpus P train/eval from a token-shard without loading it into RAM\n");
     puts("  --objective O   training objective: ar (default) or diffusion (masked, bidirectional)\n");
     puts("  --ternary       BitNet-style ternary weights {-1,0,+1} (mha + dense + ar; STE backward)\n");
+    puts("  --norm N        block + final norm: ln (LayerNorm, default) or rms (RMSNorm; mha/gqa + dense, CPU)\n");
+    puts("  --qk-norm       RMSNorm on each head's query and key, before RoPE (mha/gqa + dense, CPU)\n");
+    puts("  --attn-gate     gated attention: head outputs times sigmoid(x Wg) before Wo (mha/gqa + dense, CPU)\n");
+    puts("  --mlp M         MLP: gelu (default, 4C) or swiglu (8C/3 wide, matched params; mha/gqa + dense, CPU)\n");
     puts("  --decode-steps N   diffusion decode iterations (default = ctx)\n");
     puts("  --decode-schedule S  diffusion unmask schedule: cosine (default) or linear\n");
     puts("  --gpu           forward matmul + layernorm on the GPU (native-AMD f64, bit-exact; CPU fallback)\n");
@@ -328,6 +332,12 @@ fn main(): i64 {
     var cfg_decode_sched = 0;                        # diffusion decode schedule: 0 = cosine (default), 1 = linear
     var cfg_decode_set = 0;                          # 1 = --decode-steps or --decode-schedule was given
     var cfg_ternary = 0;                             # M16 (E6): 1 = BitNet-style ternary weights
+    var cfg_norm = 0;                                # 2a.1: 0 = LayerNorm (default), 1 = RMSNorm
+    var cfg_norm_set = 0;
+    var cfg_qkn = 0;                                 # 2a.2: 1 = QK-norm
+    var cfg_gate = 0;                                # 2a.3: 1 = gated attention
+    var cfg_mlp = 0;                                 # 2a.4: 0 = GELU, 1 = SwiGLU
+    var cfg_mlp_set = 0;
     var i = 1;
     while (i < argc()) {
         var a = argv(i);
@@ -395,6 +405,20 @@ fn main(): i64 {
             else { puts("attn11: --objective must be ar or diffusion\n"); return 1; }
         }
         elif (streq(a, "--ternary") == 1) { cfg_ternary = 1; }
+        elif (streq(a, "--qk-norm") == 1) { cfg_qkn = 1; }
+        elif (streq(a, "--attn-gate") == 1) { cfg_gate = 1; }
+        elif (streq(a, "--mlp") == 1) {
+            i = i + 1; var mk = _av(i, a); cfg_mlp_set = 1;
+            if (streq(mk, "gelu") == 1) { cfg_mlp = 0; }
+            elif (streq(mk, "swiglu") == 1) { cfg_mlp = 1; }
+            else { puts("attn11: --mlp must be gelu or swiglu\n"); return 1; }
+        }
+        elif (streq(a, "--norm") == 1) {
+            i = i + 1; var nk = _av(i, a); cfg_norm_set = 1;
+            if (streq(nk, "ln") == 1) { cfg_norm = 0; }
+            elif (streq(nk, "rms") == 1) { cfg_norm = 1; }
+            else { puts("attn11: --norm must be ln or rms\n"); return 1; }
+        }
         elif (streq(a, "--optim") == 1) {
             i = i + 1; var op = _av(i, a);
             if (streq(op, "adam") == 1) { cfg_optim = 0; }
@@ -698,11 +722,30 @@ fn main(): i64 {
         return 0;
     }
 
+    # 2a: the modern-block flags need uniform dense MHA/GQA blocks on the CPU (Muon's scope);
+    # under --load the checkpoint's flags win, and modern_scope_ok re-checks the built model.
+    var cfg_modern = 0;
+    if ((cfg_norm != 0) || (cfg_qkn == 1) || (cfg_gate == 1) || (cfg_mlp != 0)) { cfg_modern = 1; }
+    if ((cfg_modern == 1) && (load_path == 0)) {
+        if ((cfg_attn_kind != 0) || (cfg_attn_every > 0) || (cfg_num_experts != 1) || (cfg_ternary == 1)) {
+            puts("attn11: --norm rms / --qk-norm / --attn-gate / --mlp swiglu need dense mha/gqa blocks ");
+            puts("(no mla/lin/ssm, --attn-every, --experts, --ternary)\n");
+            return 1;
+        }
+    }
+    if (((cfg_norm_set == 1) || (cfg_qkn == 1) || (cfg_gate == 1) || (cfg_mlp_set == 1)) && (load_path != 0)) {
+        puts("attn11: --norm / --qk-norm / --attn-gate / --mlp ignored; the checkpoint carries its block\n");
+    }
+
     # ---- model: fresh or resumed ----
     # M16: set the ternary mode BEFORE model_init (it sizes g_qscratch + runs the
     # backstop). On --load the checkpoint loader overwrites g_ternary with the
     # image's flag (the CLI --ternary is ignored under --load, like every config).
     g_ternary = cfg_ternary;
+    g_norm_kind = cfg_norm;   # 2a.1: a fresh model's norm (the loader sets it from a v9 checkpoint)
+    g_qk_norm = cfg_qkn;      # 2a.2: likewise QK-norm
+    g_attn_gate = cfg_gate;   # 2a.3: and the attention gate
+    g_mlp_kind = cfg_mlp;     # 2a.4: and the MLP
     # X043: --mtp is a fresh-training config (aux heads are train-time, not
     # serialized), so it can't combine with --load; bound it like the other dims.
     if ((cfg_mtp < 1) || (cfg_mtp > 8)) { puts("attn11: --mtp must be in [1, 8]\n"); return 1; }
@@ -767,6 +810,15 @@ fn main(): i64 {
     }
     # 1.17.0: arm Muon on the final model (under --load the checkpoint's architecture wins,
     # so its limits are checked here, against the built model).
+    if (modern_scope_ok() != 0) {
+        puts("attn11: the modern-block flags need dense mha/gqa blocks ");
+        puts("(no mla/lin/ssm, --attn-every, --experts, --ternary)\n");
+        return 1;
+    }
+    if ((model_block_flags() != 0) && (g_gpu == 1)) {
+        puts("attn11: the modern-block flags (--norm, --qk-norm, --attn-gate, --mlp) run on the CPU (not --gpu)\n");
+        return 1;
+    }
     if ((cfg_optim != 0) && (g_gpu == 1)) {
         puts("attn11: --optim muon/lion/sf-adam run on the CPU (not with --gpu)\n"); return 1;
     }

@@ -32,6 +32,65 @@ var g_init_std = 0;   # 1.17.1 --init-std: weight-init std as f64 bits (0 = the 
 var g_init_rscale = 1; # 1.17.1: 1 = GPT-2 1/sqrt(2*NL) residual-projection init scale, 0 = off
 # the weight-init std a fresh model uses (f64 bits): --init-std, or the default 0.02
 fn g_init_std_eff(): i64 { if (g_init_std != 0) { return g_init_std; } return f64_div(f64_from(2), f64_from(100)); }
+var g_norm_kind = 0;   # 2a.1 --norm: 0 = LayerNorm (the default), 1 = RMSNorm (the bias slots stay 0)
+var g_qk_norm = 0;     # 2a.2 --qk-norm: 1 = RMSNorm on each head's query and key (gains in the block tail)
+var g_attn_gate = 0;   # 2a.3 --attn-gate: 1 = head outputs times sigma(x Wg) before Wo (Wg in the block tail)
+var g_mlp_kind = 0;    # 2a.4 --mlp: 0 = GELU (the default), 1 = SwiGLU (F = 8C/3; W3, b3 in the block tail)
+
+# The block and final norms: LayerNorm, or RMSNorm under --norm rms. Same signature and
+# caches as ln_fwd / ln_bwd: RMSNorm writes rstd only (mean is LayerNorm's) and ignores
+# beta, whose gradient it never touches. With the default kind every call is ln_*.
+fn norm_fwd(x, gamma, beta, y, mean, rstd, M, C): i64 {
+    if (g_norm_kind == 1) { return rms_fwd(x, gamma, y, rstd, M, C); }
+    return ln_fwd(x, gamma, beta, y, mean, rstd, M, C);
+}
+fn norm_bwd(x, gamma, dy, mean, rstd, dx, dgamma, dbeta, M, C): i64 {
+    if (g_norm_kind == 1) { return rms_bwd(x, gamma, dy, rstd, dx, dgamma, M, C); }
+    return ln_bwd(x, gamma, dy, mean, rstd, dx, dgamma, dbeta, M, C);
+}
+
+# 2a: the modern-block flags as one bitmask, the checkpoint v9 field [24]. Bit 0 RMSNorm,
+# bit 1 QK-norm, bit 2 the attention gate, bit 3 SwiGLU.
+fn MB_RMS(): i64 { return 1; }
+fn MB_QKN(): i64 { return 2; }
+fn MB_GATE(): i64 { return 4; }
+fn MB_SWIGLU(): i64 { return 8; }
+# Every bit a v9 checkpoint may carry.
+fn MB_KNOWN(): i64 { return 15; }
+# The MLP hidden width for flags `bf`: 4C for GELU; floor(8C/3) for SwiGLU (LLaMA's rule),
+# which keeps the MLP's parameter count at GELU's (its third matrix W3 rides the tail).
+fn _mlp_F(C, bf): i64 {
+    if ((bf & MB_SWIGLU()) != 0) { return (8 * C) / 3; }
+    return 4 * C;
+}
+# The current model's modern-block flags (0 for the GPT-2 block).
+fn model_block_flags(): i64 {
+    var f = 0;
+    if (g_norm_kind == 1) { f = f | MB_RMS(); }
+    if (g_qk_norm == 1) { f = f | MB_QKN(); }
+    if (g_attn_gate == 1) { f = f | MB_GATE(); }
+    if (g_mlp_kind == 1) { f = f | MB_SWIGLU(); }
+    return f;
+}
+# Elements of a block's modern tail for flags `bf` (pure, so the checkpoint loader sizes a
+# candidate before allocating): QK-norm adds a query and a key gain of hd each, the
+# attention gate a C x C Wg, SwiGLU its up projection W3 (C x F) and bias b3 (F).
+fn _mtail_w(C, nh, bf): i64 {
+    var w = 0;
+    if ((bf & MB_QKN()) != 0) { w = w + 2 * (C / nh); }
+    if ((bf & MB_GATE()) != 0) { w = w + C * C; }
+    if ((bf & MB_SWIGLU()) != 0) { var Fs = _mlp_F(C, bf); w = w + C * Fs + Fs; }
+    return w;
+}
+# 0 when the modern-block flags fit the built model, -1 when not: they need uniform dense
+# MHA/GQA blocks (no mla/lin/ssm, --attn-every, --experts or --ternary). The CLI also
+# keeps them off --gpu (g_gpu is not declared on the AGNOS target, so not checked here).
+fn modern_scope_ok(): i64 {
+    if (model_block_flags() == 0) { return 0; }
+    if ((g_layer_kind != 0) || (g_attn_kind != 0) || (g_num_experts != 1) || (g_ternary == 1)) { return 0 - 1; }
+    return 0;
+}
+
 var g_training = 1;    # dropout active only when training
 var g_step = 0;        # completed Adam update count (for resume + checkpoints)
 
@@ -171,10 +230,25 @@ fn _mlp_weight_size(): i64 { return _mlpw(g_C, g_F, g_num_experts); }
 # when enabled, appended after the MLP region so the weight offsets below are
 # unaffected. For MLA, Ckv == C so the bias region is 4C, same as full MHA.
 fn _blk_base_size(): i64 { return 4 * g_C + 2 * g_C * g_C + _kv_weight_size() + _mlp_weight_size(); }
-fn _blk(): i64 {
+# 2a: the modern tail starts after the attention-bias region, so no existing offset moves.
+fn _o_tail(): i64 {
     if (g_attn_bias == 1) { return _blk_base_size() + 2 * g_C + 2 * _Ckv(); }
     return _blk_base_size();
 }
+fn _blk(): i64 { return _o_tail() + _mtail_w(g_C, g_nh, model_block_flags()); }
+fn _o_qgain(): i64 { return _o_tail(); }              # 2a.2: hd query gains (shared by every head)
+fn _o_kgain(): i64 { return _o_tail() + g_C / g_nh; } # 2a.2: hd key gains
+# 2a.3: the C x C gate weight, after the QK-norm gains when both are on.
+fn _o_gate(): i64 {
+    if (g_qk_norm == 1) { return _o_tail() + 2 * (g_C / g_nh); }
+    return _o_tail();
+}
+# 2a.4: SwiGLU's up projection W3 (C x F) and its bias b3 (F), after the gate weight.
+fn _o_up(): i64 {
+    if (g_attn_gate == 1) { return _o_gate() + g_C * g_C; }
+    return _o_gate();
+}
+fn _o_b3(): i64 { return _o_up() + g_C * g_F; }
 fn _blk_base(L): i64 { return _emb_end() + L * _blk(); }
 
 # within-block offsets
@@ -348,6 +422,17 @@ var D_b = 0;      # T x C
 var D_g = 0;      # T x F
 var D_fc = 0;     # T x F
 var D_tmp = 0;    # T x C (ln residual-path scratch)
+# 2a.2 QK-norm caches (allocated only under --qk-norm): per layer the pre-norm projections
+# and the per-head rstd; shared backward scratch; a decode-row rstd scratch.
+var LA_qraw = 0; var LA_kraw = 0; var LA_qrs = 0; var LA_krs = 0;
+var D_qn = 0; var D_kn = 0; var R_qkrs = 0;
+# 2a.3 gate caches (only under --attn-gate): per layer the gate values and the ungated head
+# outputs; shared backward scratch; a decode-row scratch.
+var LA_gs = 0; var LA_cpre = 0; var D_gz = 0; var D_gx = 0; var R_grow = 0;
+# 2a.4 SwiGLU caches (only under --mlp swiglu): per layer the up projection (LA_fc holds the
+# gate pre-activation and LA_g the product h, as for GELU); shared backward scratch; a
+# decode-row scratch.
+var LA_up = 0; var D_up = 0; var D_bx = 0; var R_up = 0;
 var D_drop = 0;   # T x C (dropout-adjusted branch gradient)
 var D_lat1 = 0;   # MLA only: T x d_c (dc from W_UK; accumulates dc from W_UV)
 var D_lat2 = 0;   # MLA only: T x d_c (dc from W_UV)
@@ -571,6 +656,27 @@ fn model_alloc_bytes_hyb(V, C, T, nh, nkv, NL, NP, attn_kind, d_c, pos_kind, d_r
 # already in NP) and the ternary quantization scratch g_qscratch (C·F). Through 1.15.1
 # the pre-flight under-counted both, so a config could pass the 128 MB cap and then
 # allocate well past it (1.15.2 audit, LOW). Callers pass the mode they are building.
+# 2a: the modern block's buffers, in bytes, for flags `bf`. QK-norm: 4 per-layer pointer
+# arrays, per layer T*(C + Ckv) pre-norm projections and T*(nh + nkv) rstd, the shared
+# T*(C + Ckv) backward scratch, and a decode row of max(nh, nkv).
+fn model_alloc_modern_bytes(C, T, nh, nkv, NL, bf): i64 {
+    var e = 0;
+    if ((bf & MB_QKN()) != 0) {
+        var Ckv = nkv * (C / nh);
+        e = e + 4 * NL + NL * (T * (C + Ckv) + T * (nh + nkv)) + T * (C + Ckv) + nh;
+    }
+    if ((bf & MB_GATE()) != 0) { e = e + 2 * NL + NL * 2 * T * C + 2 * T * C + C; }
+    if ((bf & MB_SWIGLU()) != 0) {
+        # model_alloc_bytes_hyb sizes the F-wide buffers at 4C (2 per layer, 2 gradient
+        # temporaries, 2 decode rows); SwiGLU's F is 8C/3, and it adds LA_up (NL pointers +
+        # NL*T*F), D_up (T*F), D_bx (T*C) and R_up (F).
+        var Fs = _mlp_F(C, bf);
+        e = e + (Fs - 4 * C) * (2 * NL * T + 2 * T + 2);
+        e = e + NL + NL * T * Fs + T * Fs + T * C + Fs;
+    }
+    return e * 8;
+}
+
 fn model_alloc_extra_bytes(V, C, T, mtp, ternary): i64 {
     var e = 0;
     if (mtp > 1) { e = e + (mtp - 1) * (T * C + T * V + 2 * T) + 2 * T * V + 2 * T * C; }
@@ -660,7 +766,7 @@ fn model_init_full(V, C, T, nh, nkv, NL, attn_bias, dropout, seed,
             sys_exit(1);
         }
     }
-    g_V = V; g_C = C; g_T = T; g_nh = nh; g_nkv = nkv; g_NL = NL; g_F = 4 * C;
+    g_V = V; g_C = C; g_T = T; g_nh = nh; g_nkv = nkv; g_NL = NL; g_F = _mlp_F(C, model_block_flags());
     g_attn_bias = attn_bias; g_dropout = dropout; g_training = 1; g_step = 0;
     # architecture descriptor (ADR 0007). g_attn_kind/g_latent_dim/g_pos_kind/
     # g_rope_dim AND g_num_experts must be set BEFORE g_NP, since
@@ -709,12 +815,14 @@ fn model_init_full(V, C, T, nh, nkv, NL, attn_bias, dropout, seed,
     # g_layer_kind (0 = uniform, else the per-layer array) drives the per-kind
     # cache accounting — each present kind's buffers + the NL kind array.
     var abytes = model_alloc_bytes_hyb(V, C, T, nh, nkv, NL, g_NP, attn_kind, d_c, pos_kind, d_rope,
-      num_experts, topk, g_layer_kind) + model_alloc_extra_bytes(V, C, T, g_mtp, g_ternary);
+      num_experts, topk, g_layer_kind) + model_alloc_extra_bytes(V, C, T, g_mtp, g_ternary)
+    + model_alloc_modern_bytes(C, T, nh, nkv, NL, model_block_flags());
     if (abytes > CKPT_MAX_MODEL_BYTES()) {
         puts("attn11: model_init: config exceeds the 128 MB model-allocation cap\n");
         sys_exit(1);
     }
     g_gelu_cache = model_gelu_cache_on(abytes, C, T, NL, num_experts);
+    if (g_mlp_kind == 1) { g_gelu_cache = 0; }   # 2a.4: SwiGLU has no GELU to cache
 
     g_params = t_alloc(g_NP);
     g_grads = t_alloc(g_NP);
@@ -796,6 +904,12 @@ fn model_init_full(V, C, T, nh, nkv, NL, attn_bias, dropout, seed,
         L = L + 1;
     }
     t_fill(P_lnfg(), C, f64_from(1));
+    # 2a.2: the QK-norm gains start at 1, like every norm gain (no RNG draw, so every other
+    # weight is the one the run without the flag draws).
+    if (g_qk_norm == 1) {
+        var qL = 0;
+        while (qL < NL) { t_fill(PL(qL, _o_qgain()), 2 * (C / nh), f64_from(1)); qL = qL + 1; }
+    }
     # M15: the learned [MASK] embedding, inited like the token embedding (0.02).
     # AFTER every other param draw, so an AR run (objective 0, skipped) keeps its
     # exact RNG draw order — byte-identical.
@@ -810,6 +924,23 @@ fn model_init_full(V, C, T, nh, nkv, NL, attn_bias, dropout, seed,
         var mj = 0;
         while (mj < g_mtp - 1) { t_randn(P_mtp(mj), C * C, std); mj = mj + 1; }
         _rng_state = _rng_save;
+    }
+    # 2a.3: the gate weights from their own derived stream, restoring _rng_state after, so the
+    # base weights, dropout and sampling RNG equal the no-flag run's and the A/B isolates the gate.
+    if (g_attn_gate == 1) {
+        var _rng_gsave = _rng_state;
+        rng_seed(seed ^ 7368791);
+        var gL = 0;
+        while (gL < NL) { t_randn(PL(gL, _o_gate()), C * C, std); gL = gL + 1; }
+        _rng_state = _rng_gsave;
+    }
+    # 2a.4: SwiGLU's W3 from its own derived stream too (b3 stays 0, like every bias).
+    if (g_mlp_kind == 1) {
+        var _rng_usave = _rng_state;
+        rng_seed(seed ^ 2718281);
+        var uL = 0;
+        while (uL < NL) { t_randn(PL(uL, _o_up()), C * F, std); uL = uL + 1; }
+        _rng_state = _rng_usave;
     }
 
     # shared caches
@@ -933,6 +1064,38 @@ fn model_init_full(V, C, T, nh, nkv, NL, attn_bias, dropout, seed,
     R_prow = t_alloc(T); R_logits = t_alloc(V);
     G_win = t_alloc(T);
     if (pos_kind == 2) { R_qr = t_alloc(nh * d_rope); }   # decoupled rope-query row scratch
+    # 2a.2 QK-norm caches
+    if (g_qk_norm == 1) {
+        var Ckq = nkv * (C / nh);
+        LA_qraw = t_alloc(NL); LA_kraw = t_alloc(NL); LA_qrs = t_alloc(NL); LA_krs = t_alloc(NL);
+        L = 0;
+        while (L < NL) {
+            store64(LA_qraw + L * 8, t_alloc(T * C));
+            store64(LA_kraw + L * 8, t_alloc(T * Ckq));
+            store64(LA_qrs + L * 8, t_alloc(T * nh));
+            store64(LA_krs + L * 8, t_alloc(T * nkv));
+            L = L + 1;
+        }
+        D_qn = t_alloc(T * C); D_kn = t_alloc(T * Ckq); R_qkrs = t_alloc(nh);
+    }
+    # 2a.3 gate caches
+    if (g_attn_gate == 1) {
+        LA_gs = t_alloc(NL); LA_cpre = t_alloc(NL);
+        L = 0;
+        while (L < NL) {
+            store64(LA_gs + L * 8, t_alloc(T * C));
+            store64(LA_cpre + L * 8, t_alloc(T * C));
+            L = L + 1;
+        }
+        D_gz = t_alloc(T * C); D_gx = t_alloc(T * C); R_grow = t_alloc(C);
+    }
+    # 2a.4 SwiGLU caches
+    if (g_mlp_kind == 1) {
+        LA_up = t_alloc(NL);
+        L = 0;
+        while (L < NL) { store64(LA_up + L * 8, t_alloc(T * F)); L = L + 1; }
+        D_up = t_alloc(T * F); D_bx = t_alloc(T * C); R_up = t_alloc(F);
+    }
     return 0;
 }
 
@@ -1277,6 +1440,16 @@ fn embed_bwd(dx0): i64 {
 # four functions. The M14 rung-c per-layer HYBRID (1.4.3) reads the kind via
 # `_lk(L)` HERE and nowhere else — uniform models (g_layer_kind == 0) get
 # g_attn_kind back unchanged, so this is byte-identical until a hybrid is built.
+# 2a: the modern attention path's operands, 0 when their flag is off (attn_*_m skips them).
+fn _La0(arr, L): i64 { if (arr == 0) { return 0; } return La(arr, L); }
+fn _P_qg(L): i64 { if (g_qk_norm == 0) { return 0; } return PL(L, _o_qgain()); }
+fn _P_kg(L): i64 { if (g_qk_norm == 0) { return 0; } return PL(L, _o_kgain()); }
+fn _G_qg(L): i64 { if (g_qk_norm == 0) { return 0; } return GL(L, _o_qgain()); }
+fn _G_kg(L): i64 { if (g_qk_norm == 0) { return 0; } return GL(L, _o_kgain()); }
+fn _P_gate(L): i64 { if (g_attn_gate == 0) { return 0; } return PL(L, _o_gate()); }
+fn _G_gate(L): i64 { if (g_attn_gate == 0) { return 0; } return GL(L, _o_gate()); }
+fn _modern_attn(): i64 { if ((g_qk_norm == 1) || (g_attn_gate == 1)) { return 1; } return 0; }
+
 fn _attn_block_fwd(L, rows): i64 {
     var a = La(LA_a, L);
     var ak = _lk(L);
@@ -1300,6 +1473,12 @@ fn _attn_block_fwd(L, rows): i64 {
               PL(L, _o_Wuv()), P_bv(L), PL(L, _o_Wo()), P_bo(L),
               a, A_attn, La(LA_arena, L), La(LA_c, L), rows, g_C, g_nh, g_latent_dim);
         }
+    } elif (_modern_attn() == 1) {
+        attn_fwd_m(PL(L, _o_Wq()), P_bq(L), PL(L, _o_Wk()), P_bk(L),
+          PL(L, _o_Wv()), P_bv(L), PL(L, _o_Wo()), P_bo(L),
+          a, A_attn, La(LA_arena, L), rows, g_C, g_nh, g_nkv, g_pos_kind,
+          _P_qg(L), _P_kg(L), _La0(LA_qraw, L), _La0(LA_kraw, L), _La0(LA_qrs, L), _La0(LA_krs, L),
+          _P_gate(L), _La0(LA_gs, L), _La0(LA_cpre, L));
     } else {
         attn_fwd(PL(L, _o_Wq()), P_bq(L), PL(L, _o_Wk()), P_bk(L),
           PL(L, _o_Wv()), P_bv(L), PL(L, _o_Wo()), P_bo(L),
@@ -1338,6 +1517,15 @@ fn _attn_block_bwd(L): i64 {
               GL(L, _o_Wuv()), G_bv(L), GL(L, _o_Wo()), G_bo(L),
               La(LA_arena, L), La(LA_c, L), D_lat1, D_lat2, g_T, g_C, g_nh, g_latent_dim);
         }
+    } elif (_modern_attn() == 1) {
+        attn_bwd_m(PL(L, _o_Wq()), PL(L, _o_Wk()), PL(L, _o_Wv()), PL(L, _o_Wo()),
+          La(LA_a, L), D_drop, D_a,
+          GL(L, _o_Wq()), G_bq(L), GL(L, _o_Wk()), G_bk(L),
+          GL(L, _o_Wv()), G_bv(L), GL(L, _o_Wo()), G_bo(L),
+          La(LA_arena, L), g_T, g_C, g_nh, g_nkv, g_pos_kind,
+          _P_qg(L), _P_kg(L), _G_qg(L), _G_kg(L),
+          _La0(LA_qraw, L), _La0(LA_kraw, L), _La0(LA_qrs, L), _La0(LA_krs, L), D_qn, D_kn,
+          _P_gate(L), _G_gate(L), _La0(LA_gs, L), _La0(LA_cpre, L), D_gz, D_gx);
     } else {
         attn_bwd(PL(L, _o_Wq()), PL(L, _o_Wk()), PL(L, _o_Wv()), PL(L, _o_Wo()),
           La(LA_a, L), D_drop, D_a,
@@ -1372,6 +1560,11 @@ fn _attn_block_fwd_row(L, pos): i64 {
               R_a, R_attn, La(LA_c, L), _at_Kc(ar, g_T, g_C), _at_Vc(ar, g_T, g_C, g_C),
               R_prow, R_concat, R_q, pos, g_C, g_nh, g_latent_dim);
         }
+    } elif (_modern_attn() == 1) {
+        attn_fwd_row_m(PL(L, _o_Wq()), P_bq(L), PL(L, _o_Wk()), P_bk(L),
+          PL(L, _o_Wv()), P_bv(L), PL(L, _o_Wo()), P_bo(L),
+          R_a, R_attn, La(KV_K, L), La(KV_V, L), R_prow, R_concat,
+          R_q, pos, g_C, g_nh, g_nkv, g_pos_kind, _P_qg(L), _P_kg(L), R_qkrs, _P_gate(L), R_grow);
     } else {
         attn_fwd_row(PL(L, _o_Wq()), P_bq(L), PL(L, _o_Wk()), P_bk(L),
           PL(L, _o_Wv()), P_bv(L), PL(L, _o_Wo()), P_bo(L),
@@ -1392,7 +1585,7 @@ fn model_forward(): i64 {
     while (L < g_NL) {
         var xin = La(LA_resid, L);
         var a = La(LA_a, L);
-        ln_fwd(xin, PL(L, _o_ln1g()), PL(L, _o_ln1b()), a, La(LA_m1, L), La(LA_r1, L), T, C);
+        norm_fwd(xin, PL(L, _o_ln1g()), PL(L, _o_ln1b()), a, La(LA_m1, L), La(LA_r1, L), T, C);
         _attn_block_fwd(L, T);
         # residual dropout on the attention branch
         dropout_gen_mask(La(LA_dmask_attn, L), TC, g_dropout, g_training);
@@ -1401,7 +1594,7 @@ fn model_forward(): i64 {
         var i = 0;
         while (i < TC) { store64(xmid + i * 8, f64_add(load64(xin + i * 8), load64(A_attn + i * 8))); i = i + 1; }
         var b = La(LA_b, L);
-        ln_fwd(xmid, PL(L, _o_ln2g()), PL(L, _o_ln2b()), b, La(LA_m2, L), La(LA_r2, L), T, C);
+        norm_fwd(xmid, PL(L, _o_ln2g()), PL(L, _o_ln2b()), b, La(LA_m2, L), La(LA_r2, L), T, C);
         if (g_num_experts > 1) {
             # MoE: route b through the top-K experts into A_mlp, accumulate the
             # block's load-balance aux loss (router is position-independent, so
@@ -1411,6 +1604,9 @@ fn model_forward(): i64 {
               g_moe_sc, T, C, F, g_num_experts, g_expert_topk);
             g_aux_loss = f64_add(g_aux_loss,
               moe_aux_fwd(La(LA_mlogits, L), La(LA_msel, L), g_aux_alpha, g_moe_sc, T, g_num_experts, g_expert_topk));
+        } elif (g_mlp_kind == 1) {
+            swiglu_fwd(b, PL(L, _o_Wfc()), PL(L, _o_bfc()), PL(L, _o_up()), PL(L, _o_b3()),
+              PL(L, _o_Wproj()), PL(L, _o_bproj()), La(LA_fc, L), La(LA_up, L), La(LA_g, L), A_mlp, T, C, F);
         } else {
             var fc = La(LA_fc, L); var gg = La(LA_g, L);
             qlinear_fwd(b, PL(L, _o_Wfc()), PL(L, _o_bfc()), fc, T, C, F);
@@ -1430,7 +1626,7 @@ fn model_forward(): i64 {
         while (i < TC) { store64(xout + i * 8, f64_add(load64(xmid + i * 8), load64(A_mlp + i * 8))); i = i + 1; }
         L = L + 1;
     }
-    ln_fwd(La(LA_resid, g_NL), P_lnfg(), P_lnfb(), A_f, A_meanf, A_rstdf, T, C);
+    norm_fwd(La(LA_resid, g_NL), P_lnfg(), P_lnfb(), A_f, A_meanf, A_rstdf, T, C);
     head_fwd();
     # M15 masked diffusion: the loss is CE over the MASKED positions only (the
     # model is bidirectional via g_bidir; no MoE aux term — MoE is disallowed with
@@ -1493,7 +1689,7 @@ fn model_fwd_row_n(tok, pos, need_logits): i64 {
     }
     var L = 0;
     while (L < g_NL) {
-        ln_fwd(R_x, PL(L, _o_ln1g()), PL(L, _o_ln1b()), R_a, R_mean, R_rstd, 1, C);
+        norm_fwd(R_x, PL(L, _o_ln1g()), PL(L, _o_ln1b()), R_a, R_mean, R_rstd, 1, C);
         _attn_block_fwd_row(L, pos);
         if ((need_logits == 0) && (L == g_NL - 1)) { return 0; }   # caches extended; nothing below is read
         c = 0;
@@ -1501,7 +1697,7 @@ fn model_fwd_row_n(tok, pos, need_logits): i64 {
             store64(R_xmid + c * 8, f64_add(load64(R_x + c * 8), load64(R_attn + c * 8)));
             c = c + 1;
         }
-        ln_fwd(R_xmid, PL(L, _o_ln2g()), PL(L, _o_ln2b()), R_b, R_mean, R_rstd, 1, C);
+        norm_fwd(R_xmid, PL(L, _o_ln2g()), PL(L, _o_ln2b()), R_b, R_mean, R_rstd, 1, C);
         if (g_num_experts > 1) {
             # MoE is position-independent: the cached single row runs the SAME
             # moe_fwd kernel on one row as training runs on T — so a token's MLP
@@ -1510,6 +1706,9 @@ fn model_fwd_row_n(tok, pos, need_logits): i64 {
             moe_fwd(R_b, PL(L, _o_Wgate()), PL(L, _o_expert(0)), R_mlp,
               La(LA_mlogits, L), La(LA_msel, L), La(LA_mgate, L), La(LA_mefc, L), La(LA_megg, L),
               g_moe_sc, 1, C, F, g_num_experts, g_expert_topk);
+        } elif (g_mlp_kind == 1) {
+            swiglu_fwd(R_b, PL(L, _o_Wfc()), PL(L, _o_bfc()), PL(L, _o_up()), PL(L, _o_b3()),
+              PL(L, _o_Wproj()), PL(L, _o_bproj()), R_fc, R_up, R_g, R_mlp, 1, C, F);
         } else {
             qlinear_fwd(R_b, PL(L, _o_Wfc()), PL(L, _o_bfc()), R_fc, 1, C, F);
             gelu_fwd(R_fc, R_g, F);
@@ -1522,7 +1721,7 @@ fn model_fwd_row_n(tok, pos, need_logits): i64 {
         }
         L = L + 1;
     }
-    ln_fwd(R_x, P_lnfg(), P_lnfb(), R_f, R_mean, R_rstd, 1, C);
+    norm_fwd(R_x, P_lnfg(), P_lnfb(), R_f, R_mean, R_rstd, 1, C);
     head_fwd_row(R_f, R_logits);
     return 0;
 }
@@ -1540,17 +1739,20 @@ fn model_eval_window(n): i64 {
     while (L < g_NL) {
         var xin = La(LA_resid, L);
         var a = La(LA_a, L);
-        ln_fwd(xin, PL(L, _o_ln1g()), PL(L, _o_ln1b()), a, La(LA_m1, L), La(LA_r1, L), n, C);
+        norm_fwd(xin, PL(L, _o_ln1g()), PL(L, _o_ln1b()), a, La(LA_m1, L), La(LA_r1, L), n, C);
         _attn_block_fwd(L, n);
         var xmid = La(LA_xmid, L);
         var i = 0;
         while (i < nC) { store64(xmid + i * 8, f64_add(load64(xin + i * 8), load64(A_attn + i * 8))); i = i + 1; }
         var b = La(LA_b, L);
-        ln_fwd(xmid, PL(L, _o_ln2g()), PL(L, _o_ln2b()), b, La(LA_m2, L), La(LA_r2, L), n, C);
+        norm_fwd(xmid, PL(L, _o_ln2g()), PL(L, _o_ln2b()), b, La(LA_m2, L), La(LA_r2, L), n, C);
         if (g_num_experts > 1) {
             moe_fwd(b, PL(L, _o_Wgate()), PL(L, _o_expert(0)), A_mlp,
               La(LA_mlogits, L), La(LA_msel, L), La(LA_mgate, L), La(LA_mefc, L), La(LA_megg, L),
               g_moe_sc, n, C, F, g_num_experts, g_expert_topk);
+        } elif (g_mlp_kind == 1) {
+            swiglu_fwd(b, PL(L, _o_Wfc()), PL(L, _o_bfc()), PL(L, _o_up()), PL(L, _o_b3()),
+              PL(L, _o_Wproj()), PL(L, _o_bproj()), La(LA_fc, L), La(LA_up, L), La(LA_g, L), A_mlp, n, C, F);
         } else {
             var fc = La(LA_fc, L); var gg = La(LA_g, L);
             qlinear_fwd(b, PL(L, _o_Wfc()), PL(L, _o_bfc()), fc, n, C, F);
@@ -1564,7 +1766,7 @@ fn model_eval_window(n): i64 {
         while (i < nC) { store64(xout + i * 8, f64_add(load64(xmid + i * 8), load64(A_mlp + i * 8))); i = i + 1; }
         L = L + 1;
     }
-    ln_fwd(La(LA_resid, g_NL), P_lnfg(), P_lnfb(), A_f, A_meanf, A_rstdf, n, C);
+    norm_fwd(La(LA_resid, g_NL), P_lnfg(), P_lnfb(), A_f, A_meanf, A_rstdf, n, C);
     head_fwd_n(n);
     return 0;
 }
@@ -1586,7 +1788,7 @@ fn model_backward(): i64 {
     # rejects --mtp with diffusion; this is the in-library backstop, 1.15.2 audit).
     if ((g_mtp > 1) && (g_training == 1) && (g_objective == 0)) { mtp_aux_backward(); }
     # through final LN: D_f -> D_resid (= d resid[NL])
-    ln_bwd(La(LA_resid, g_NL), P_lnfg(), D_f, A_meanf, A_rstdf, D_resid, G_lnfg(), G_lnfb(), T, C);
+    norm_bwd(La(LA_resid, g_NL), P_lnfg(), D_f, A_meanf, A_rstdf, D_resid, G_lnfg(), G_lnfb(), T, C);
     var L = g_NL - 1;
     while (L >= 0) {
         var xin = La(LA_resid, L);
@@ -1605,6 +1807,10 @@ fn model_backward(): i64 {
               g_moe_sc, T, C, F, g_num_experts, g_expert_topk);
             moe_aux_bwd(La(LA_mlogits, L), La(LA_msel, L), g_aux_alpha, La(LA_b, L), PL(L, _o_Wgate()),
               D_b, GL(L, _o_Wgate()), g_moe_dlaux, g_moe_sc, T, C, g_num_experts, g_expert_topk);
+        } elif (g_mlp_kind == 1) {
+            swiglu_bwd(La(LA_b, L), PL(L, _o_Wfc()), PL(L, _o_up()), PL(L, _o_Wproj()), D_drop, D_b,
+              GL(L, _o_Wfc()), GL(L, _o_bfc()), GL(L, _o_up()), GL(L, _o_b3()), GL(L, _o_Wproj()), GL(L, _o_bproj()),
+              La(LA_fc, L), La(LA_up, L), La(LA_g, L), D_g, D_fc, D_up, D_bx, T, C, F);
         } else {
             qlinear_bwd(La(LA_g, L), PL(L, _o_Wproj()), D_drop, D_g, GL(L, _o_Wproj()), GL(L, _o_bproj()), T, F, C);
             var gt = 0;   # the forward's cached tanh when valid, else 0 (recompute)
@@ -1612,7 +1818,7 @@ fn model_backward(): i64 {
             gelu_bwd_t(La(LA_fc, L), gt, D_g, D_fc, T * F);
             qlinear_bwd(La(LA_b, L), PL(L, _o_Wfc()), D_fc, D_b, GL(L, _o_Wfc()), GL(L, _o_bfc()), T, C, F);
         }
-        ln_bwd(xmid, PL(L, _o_ln2g()), D_b, La(LA_m2, L), La(LA_r2, L), D_tmp,
+        norm_bwd(xmid, PL(L, _o_ln2g()), D_b, La(LA_m2, L), La(LA_r2, L), D_tmp,
           GL(L, _o_ln2g()), GL(L, _o_ln2b()), T, C);
         # d_xmid = D_resid (residual) + D_tmp (ln2 path)
         t_copy(D_xmid, D_resid, TC);
@@ -1620,7 +1826,8 @@ fn model_backward(): i64 {
         # attention: d(attn branch output) = D_xmid; back through its dropout, then attn.
         dropout_bwd(La(LA_dmask_attn, L), D_xmid, D_drop, TC);
         _attn_block_bwd(L);
-        ln_bwd(xin, PL(L, _o_ln1g()), D_a, La(LA_m1, L), La(LA_r1, L), D_tmp, GL(L, _o_ln1g()), GL(L, _o_ln1b()), T, C);
+        norm_bwd(xin, PL(L, _o_ln1g()), D_a, La(LA_m1, L), La(LA_r1, L), D_tmp,
+          GL(L, _o_ln1g()), GL(L, _o_ln1b()), T, C);
         # d_xin = d_xmid (residual) + D_tmp (ln1 path) ; becomes next D_resid
         t_copy(D_resid, D_xmid, TC);
         t_add_into(D_resid, D_tmp, TC);
@@ -1735,7 +1942,7 @@ fn muon_init(): i64 {
     }
     var C = g_C; var F = g_F; var Ckv = _Ckv();
     g_muon_mask = alloc(g_NP);
-    g_muon_mats = alloc(g_NL * 6 * 24);
+    g_muon_mats = alloc(g_NL * 8 * 24);   # 6 per block, + the gate's Wg and SwiGLU's W3 (2a)
     var big = C * F;
     g_ns_x = alloc(big * 8); g_ns_xt = alloc(big * 8); g_ns_u = alloc(big * 8); g_ns_o = alloc(big * 8);
     g_ns_a = alloc(C * C * 8); g_ns_a2 = alloc(C * C * 8); g_ns_b = alloc(C * C * 8); g_ns_bx = alloc(big * 8);
@@ -1755,6 +1962,8 @@ fn muon_init(): i64 {
         _muon_add(b + _o_Wo(), C, C);
         _muon_add(b + _o_Wfc(), C, F);
         _muon_add(b + _o_Wproj(), F, C);
+        if (g_attn_gate == 1) { _muon_add(b + _o_gate(), C, C); }   # 2a.3: the gate weight
+        if (g_mlp_kind == 1) { _muon_add(b + _o_up(), C, F); }      # 2a.4: SwiGLU's W3
         L = L + 1;
     }
     g_optim = 1;

@@ -10,6 +10,12 @@
 #   --- v7 only (M15 char-diffusion, ADR 0013): ---
 #   [22] objective (0 = AR, 1 = masked diffusion). v7 is UNIFORM (no per-layer
 #        region) and carries an extra C in NP for the learned mask_emb (after lnf_b).
+#   --- v9 only (2a, the modern block): [22] objective, [23] ternary (always 0), and
+#   [24] the block-flags bitmask (bit 0 RMSNorm, bit 1 QK-norm, bit 2 the attention gate,
+#   bit 3 SwiGLU; QK-norm's 2*hd gains, the gate's C x C weight and SwiGLU's W3 + b3 ride NP
+#   in each block's modern tail, and SwiGLU sets the MLP width to 8C/3).
+#   v9 is written only when a flag is set, and is uniform dense MHA/GQA, so it carries no
+#   per-layer region. ---
 #   --- v6 only (a per-layer mixer HYBRID, M14 rung c/d, ADR 0011/0012): ---
 #   [22 .. 22+NL)         per-layer mixer kinds (0=mha,1=mla,2=lin,3=ssm)
 #   (slot [22] is the objective for v7 OR the per-layer base for v6 — mutually
@@ -52,6 +58,7 @@ fn CKPT_MAGIC(): i64 { return 0x4154544E31317631; }   # "ATTN11v1" (file family)
 # v5/v6/v7 byte-identical (ver < 8 => no [23]). Ternary and diffusion are mutually
 # exclusive (the v1.6.0 scope), so a v8 image always has objective == 0.
 fn CKPT_VER(): i64 {
+    if (model_block_flags() != 0) { return 9; }
     if (g_ternary == 1) { return 8; }
     if (g_objective == 1) { return 7; }
     if (g_layer_kind != 0) { return 6; }
@@ -66,8 +73,11 @@ fn CKPT_HDR(): i64 { return 22; }                     # v5/v6 fixed header i64 f
 fn CKPT_HDR_V7(): i64 { return 23; }
 # v8 (M16, ternary): 24 fixed fields — objective at [22], g_ternary at [23].
 fn CKPT_HDR_V8(): i64 { return 24; }
+# v9 (2a, the modern block): 25 fixed fields — objective [22], ternary [23], block flags [24].
+fn CKPT_HDR_V9(): i64 { return 25; }
 # The fixed-header size the CURRENT model serializes with (24 ternary / 23 diffusion).
 fn _ckpt_hdr_cur(): i64 {
+    if (model_block_flags() != 0) { return CKPT_HDR_V9(); }
     if (g_ternary == 1) { return CKPT_HDR_V8(); }
     if (g_objective == 1) { return CKPT_HDR_V7(); }
     return CKPT_HDR();
@@ -122,9 +132,13 @@ fn ckpt_expected_np_moe(V, C, T, nh, NL, bias, nkv, attn_kind, d_c, pos_kind, d_
 # present kinds (computed by the caller via _kvw_hyb), not a single kind's. The
 # bias region (2C+2Ckv) and the MLP region are layout-uniform across kinds.
 fn ckpt_expected_np_kvw(V, C, T, nh, NL, bias, nkv, kvw_blk, num_experts): i64 {
+    return ckpt_expected_np_kvwf(V, C, T, nh, NL, bias, nkv, kvw_blk, num_experts, 4 * C);
+}
+# The same at an explicit MLP width F (2a.4: SwiGLU's 8C/3).
+fn ckpt_expected_np_kvwf(V, C, T, nh, NL, bias, nkv, kvw_blk, num_experts, F): i64 {
     var Ckv = nkv * (C / nh);
     var emb = V * C + T * C;
-    var blkbase = 4 * C + 2 * C * C + kvw_blk + _mlpw(C, 4 * C, num_experts);
+    var blkbase = 4 * C + 2 * C * C + kvw_blk + _mlpw(C, F, num_experts);
     var blk = blkbase;
     if (bias == 1) { blk = blkbase + 2 * C + 2 * Ckv; }    # MLA: Ckv == C, so 4C, same as full MHA
     return emb + NL * blk + 2 * C;
@@ -184,6 +198,9 @@ fn ckpt_serialize(buf): i64 {
     # M16 v8: the ternary flag at slot [23] — only for a ternary image (g_ternary
     # == 1). v5/v6/v7 write nothing here, so they stay byte-identical.
     if (CKPT_VER() >= 8) { store64(buf + 23 * 8, g_ternary); }
+    # 2a v9: the modern-block flags at slot [24] — only when one is set, so v5..v8 stay
+    # byte-identical.
+    if (CKPT_VER() >= 9) { store64(buf + 24 * 8, model_block_flags()); }
     # M14 rung-c per-layer mixer kinds (v6) — only present when a hybrid; appended
     # after the (version-correct) fixed header. A v7 diffusion image is uniform, so
     # pl == 0 here.
@@ -213,7 +230,7 @@ fn ckpt_load_buf(buf, len): i64 {
     if (len < CKPT_HDR_V1() * 8) { return 0 - 1; }
     if (load64(buf + 0 * 8) != CKPT_MAGIC()) { return 0 - 2; }
     var ver = load64(buf + 1 * 8);
-    if ((ver < 1) || (ver > 8)) { return 0 - 3; }   # versions 1..8 (v7 = diffusion, v8 = M16 ternary)
+    if ((ver < 1) || (ver > 9)) { return 0 - 3; }   # versions 1..9 (v7 diffusion, v8 ternary, v9 modern block)
     var hdr = CKPT_HDR_V1();
     if (ver == 2) { hdr = CKPT_HDR_V2(); }
     if (ver == 3) { hdr = CKPT_HDR_V3(); }
@@ -222,6 +239,7 @@ fn ckpt_load_buf(buf, len): i64 {
     if (ver == 6) { hdr = CKPT_HDR(); }   # v6: 22 fixed fields + the NL per-layer region (added as pl below)
     if (ver == 7) { hdr = CKPT_HDR_V7(); }   # v7: 23 fixed fields (objective at [22]); uniform, so no per-layer region
     if (ver == 8) { hdr = CKPT_HDR_V8(); }   # v8: 24 fixed fields (objective [22] + ternary [23]); uniform AR
+    if (ver == 9) { hdr = CKPT_HDR_V9(); }   # v9: 25 fixed fields (+ block flags [24]); uniform dense MHA/GQA
     if (len < hdr * 8) { return 0 - 1; }
     var V = load64(buf + 2 * 8);
     var C = load64(buf + 3 * 8);
@@ -361,6 +379,15 @@ fn ckpt_load_buf(buf, len): i64 {
     if (ternary == 1) {
         if ((attn_kind != 0) || (pos_kind != 0) || (num_experts != 1) || (objective != 0)) { return 0 - 49; }
     }
+    # 2a modern-block flags (v9). v1..v8 synthesize 0 (the GPT-2 block). A v9 image always
+    # sets a known bit (-51 otherwise) and is uniform dense MHA/GQA and not ternary (-52);
+    # v9 carries no per-layer region, so it is uniform by construction.
+    var bflags = 0;
+    if (ver >= 9) {
+        bflags = load64(buf + 24 * 8);
+        if ((bflags == 0) || ((bflags & ~MB_KNOWN()) != 0)) { return 0 - 51; }
+        if ((attn_kind != 0) || (num_experts != 1) || (ternary != 0)) { return 0 - 52; }
+    }
     # M14 per-layer hybrid (v6, ADR 0011; rung c+d). v1..v5 carry no per-layer
     # region and run uniform (the descriptor's attn_kind everywhere), so they cannot
     # hit -46. The NL kinds sit at [CKPT_HDR() .. CKPT_HDR()+NL); bound the read
@@ -380,7 +407,8 @@ fn ckpt_load_buf(buf, len): i64 {
         if (_hybrid_kinds_ok(kinds, NL, C, nh, nkv, d_c, pos_kind, d_rope) == 0) { return 0 - 46; }
         kvw_blk = _kvw_hyb(kinds, NL, C, nh, nkv, d_c, pos_kind, d_rope);
     }
-    var expnp = ckpt_expected_np_kvw(V, C, T, nh, NL, bias, nkv, kvw_blk, num_experts);
+    var expnp = ckpt_expected_np_kvwf(V, C, T, nh, NL, bias, nkv, kvw_blk, num_experts, _mlp_F(C, bflags));
+    expnp = expnp + NL * _mtail_w(C, nh, bflags);   # 2a: each block's modern tail (0 before v9)
     if (objective == 1) { expnp = expnp + C; }   # M15: the learned mask_emb (C) appended after lnf_b
     if ((np < 1) || (np > CKPT_MAX_NP())) { return 0 - 13; }
     if (np != expnp) { return 0 - 10; }
@@ -388,7 +416,8 @@ fn ckpt_load_buf(buf, len): i64 {
     # np) and the 4 parameter vectors must also fit the allocator. Reject any
     # config whose model_init total would exceed the cap — BEFORE allocating.
     var abytes = model_alloc_bytes_hyb(V, C, T, nh, nkv, NL, np, attn_kind, d_c, pos_kind, d_rope,
-      num_experts, topk, kinds) + model_alloc_extra_bytes(V, C, T, 1, ternary);   # a --load never carries MTP
+      num_experts, topk, kinds) + model_alloc_extra_bytes(V, C, T, 1, ternary)   # a --load never carries MTP
+    + model_alloc_modern_bytes(C, T, nh, nkv, NL, bflags);
     if (abytes > CKPT_MAX_MODEL_BYTES()) { return 0 - 18; }
     var need = (hdr + pl + Vb + 2 * K + 3 * np) * 8;
     if (len != need) { return 0 - 11; }
@@ -494,6 +523,16 @@ fn ckpt_load_buf(buf, len): i64 {
     # (0 for a non-ternary image) so a prior ternary load in the same process can't
     # leak into this one.
     g_ternary = ternary;
+    # 2a: the modern-block flags, set before construction for the same reason (and to
+    # clear a previous load's).
+    g_norm_kind = 0;
+    if ((bflags & MB_RMS()) != 0) { g_norm_kind = 1; }
+    g_qk_norm = 0;
+    if ((bflags & MB_QKN()) != 0) { g_qk_norm = 1; }
+    g_attn_gate = 0;
+    if ((bflags & MB_GATE()) != 0) { g_attn_gate = 1; }
+    g_mlp_kind = 0;
+    if ((bflags & MB_SWIGLU()) != 0) { g_mlp_kind = 1; }
     if (pl > 0) {
         model_init_full(V, C, T, nh, nkv, NL, bias, drop, 1, attn_kind, d_c, pos_kind, d_rope,
           num_experts, topk, buf + CKPT_HDR() * 8, 0);

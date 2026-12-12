@@ -4,6 +4,128 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-12
+
+The modern block (#2a, opened 2026-12-12 ahead of #1's remainder by operator ruling): the pieces
+every 2025–26 model is built from, each behind an opt-in flag. They are RMSNorm, QK-norm, gated
+attention and the SwiGLU MLP, and every flag combines with the others. With no new flag every
+output is byte-identical to 1.17.1, checked by a golden dump: 22 runs covering every mixer,
+objective and optimizer, plus save → resume and `--gen-only`, captured from the 1.17.1 binary
+before the first change.
+
+**Not in this release:** the untied LM head (bite 2a.5) and the measurements (2a.6). The four
+flags ship gradient-checked and decode-identical but **unmeasured** — no X-series entry yet says
+whether any of them helps at this scale. Those bites, and a rupantara issue listing the forward
+pieces to extract (2a.7), come next.
+
+### Added
+
+- **`--norm rms`: RMSNorm at all three norm sites** (each block's two and the final one) — bite 2a.1.
+  - **How.** `rms_fwd` / `rms_bwd` in `src/ops.cyr` compute y = x · rstd · gamma with eps 1e-5,
+    the same math as tentib's (Zhang & Sennrich 2019). `norm_fwd` / `norm_bwd` in
+    `src/model.cyr` dispatch to them or to LayerNorm at the 12 call sites: forward, cached
+    decode, eval window and backward.
+  - **Layout unchanged.** RMSNorm has no bias, so the LayerNorm bias slots stay at their zero
+    init and get no gradient. The reported parameter count includes them.
+  - **Scope.** Dense MHA/GQA blocks, learned or RoPE positions, AR or diffusion, CPU only. MLA,
+    lin, ssm, `--attn-every`, `--experts`, `--ternary` and `--gpu` are refused with a message,
+    and `modern_scope_ok` re-checks the built model.
+  - **Checkpoint v9.** One more fixed field, a block-flags bitmask at [24] (bit 0 RMSNorm), is
+    written only when a flag is set, so v5–v8 stay byte-identical. The loader refuses a v9
+    with no known flag (-51) or outside dense MHA/GQA (-52) before any allocation. `--load`
+    takes the checkpoint's norm; a `--norm` given with it is reported as ignored.
+  - **Tests** (+42: 1182 → **1224** on x86_64, 1175 → **1217** on aarch64):
+    - an RMSNorm op grad check;
+    - a full-model grad check, which also asserts that every norm bias slot gets exactly
+      zero gradient;
+    - cached decode bit-identical to the batch forward under MHA, GQA, MQA and coupled RoPE;
+    - the v9 round trip and its refusals;
+    - the scope check.
+
+    Mutation: 3/3 caught — a wrong RMSNorm backward, the decode path keeping LayerNorm, and
+    the loader dropping the flag. The fuzz harness and the AGNOS build pass.
+- **`--qk-norm`: QK-norm** (OLMo 2, Qwen3) — bite 2a.2.
+  - **How.** An RMSNorm over each head's query and key vectors, with one learned gain per head
+    dimension shared across heads, applied after the projection and before RoPE. A (T, C)
+    query block is (T·nh, hd) rows of head vectors, so the RMSNorm kernels run per head
+    unchanged. `attn_fwd_m` / `attn_bwd_m` / `attn_fwd_row_m` carry it; the plain attention
+    functions are untouched.
+  - **Layout.** The gains (2 × hd per block) are the first entries of a new per-block "modern
+    tail" after the attention-bias region, so no existing offset moves. They start at 1 with
+    no RNG draw, so every other weight equals the no-flag run's.
+  - **Buffers.** The pre-norm projections and per-head rstd caches are allocated only under the
+    flag and counted in the 128 MB pre-flight.
+  - **Checkpoint.** v9 bit 1. The loader adds the tail to the expected parameter count, so
+    flags that disagree with the payload are refused (-10).
+  - **Tests** (+54: **1278** on x86_64, **1271** on aarch64):
+    - full-model grad checks at MHA with learned positions, at MQA with RoPE, and with
+      RMSNorm at GQA with RoPE, covering both gains, Wq, Wk, the query bias and the
+      embeddings;
+    - cached decode bit-identical to the batch forward in five configurations;
+    - layout, init and a v9 round trip;
+    - a pre-flight accounting pin at C = 64.
+
+    These checks take their finite differences at a step of 1e-5. QK-norm divides by a small
+    RMS at the 0.02 init, so the loss is sharply curved in Wq. An ε sweep (dWq, MQA + RoPE)
+    gave maxrel 4.6e-2 / 4.8e-4 / 4.8e-6 at ε 1e-3 / 1e-4 / 1e-5 and a 4e-6 floor below
+    that, the truncation signature of a correct gradient, so the 1e-4 tolerance stands.
+
+    Mutation: 3/3 caught — the backward skipping the key norm, the decode row skipping it,
+    and the loader dropping the flag.
+- **`--attn-gate`: gated attention** (Qiu et al. 2025, arXiv 2505.06708, the NeurIPS 2025 best
+  paper's best variant) — bite 2a.3.
+  - **How.** Each head's output is multiplied elementwise by σ(x W_g) before W_o, with x the
+    block's normed input, W_g a C × C weight and no gate bias. The modern attention functions
+    carry it alone or together with QK-norm. `sigmoid_fwd` (`src/ops.cyr`) uses the
+    overflow-free two-branch form.
+  - **Layout.** W_g follows the QK-norm gains in the block tail. It is drawn from its own
+    derived RNG stream with `_rng_state` restored, so every base weight, dropout mask and
+    sample equals the no-flag run's, and an A/B isolates the gate. The gate values and ungated
+    head outputs are cached per layer under the flag and counted in the pre-flight.
+  - **Checkpoint.** v9 bit 2.
+  - **Tests** (+55: **1333** on x86_64, **1326** on aarch64):
+    - full-model grad checks at MHA, at GQA, and stacked with QK-norm and RMSNorm at MQA
+      with RoPE, covering the gate weight in both blocks, Wq, Wo and the embeddings;
+    - cached decode bit-identical to the batch forward in five configurations;
+    - layout, independent init (base weights equal to the no-flag model's) and a v9 round
+      trip;
+    - an accounting pin.
+
+    These checks run at init std 0.3. At the 0.02 init the gated model's gradients are tiny
+    (max |dWq| 2.4e-6), so roundoff swamps their relative error: an ε sweep gave maxrel
+    7.7e-7 / 1.6e-5 / 1.0e-4 / 1.0e-3 at ε 1e-3 / 1e-4 / 1e-5 / 1e-6, growing as the step
+    shrinks. At std 0.3 every block agrees to ≤ 2.7e-7 at the default step.
+
+    Mutation: 4/4 caught — the gate's dx dropped, the head gradient left unscaled, the decode
+    row skipping the gate, and the loader dropping the flag.
+- **`--mlp swiglu`: the SwiGLU MLP** (Shazeer 2020, the LLaMA MLP) — bite 2a.4.
+  - **How.** W2 · (silu(x W1 + b1) ⊙ (x W3 + b3)) + b2, with `swiglu_fwd` / `swiglu_bwd` in
+    `src/ops.cyr` used at all four MLP sites: forward, backward, cached decode and eval window.
+  - **Matched parameters.** The hidden width is F = ⌊8C/3⌋ (LLaMA's rule): 8,362 MLP
+    parameters per block at C = 32, against GELU's 8,352.
+  - **Layout.** W1 and W2 sit in the dense MLP slots (`Wfc` / `Wproj`) at the narrower F. W3
+    and b3 follow the gate weight in the block tail, with W3 drawn from its own RNG stream.
+  - **Knock-on changes.**
+    - The GELU tanh cache is off, since there is no GELU.
+    - The pre-flight corrects the F-wide buffers from 4C to 8C/3 and adds the up-projection
+      cache.
+    - The checkpoint's expected parameter count takes F explicitly
+      (`ckpt_expected_np_kvwf`).
+    - v9 bit 3.
+    - **Muon also covers W3, and the gate's W_g** — 8 matrices a block under both flags — so
+      Muon measurements of the modern block are not left half on Adam.
+  - **Tests** (+57: **1390** on x86_64, **1383** on aarch64):
+    - a SwiGLU op grad check (dx and all six weights and biases, ≤ 1.1e-7);
+    - full-model grad checks at MHA with learned positions and at GQA with RoPE (≤ 9e-6 at
+      the default init and step);
+    - cached decode bit-identical in five configurations, including all four flags together;
+    - the width, the matched count, the layout, Muon's coverage and a v9 round trip;
+    - an accounting pin.
+
+    Mutation: 5/5 caught — a wrong silu derivative, dx missing the W3 path, the decode row
+    reading the wrong buffer, the loader dropping the flag, and the pre-flight missing the F
+    correction.
+
 ## [1.17.1] - 2026-11-09
 
 Training dynamics (#1), the rest of the lane: two more optimizers, `--optim lion` and

@@ -1066,3 +1066,150 @@ fn attn_mla_dec_fwd_row(Wq, bq, Wdkv, Wuk, buk, Wuv, buv, Wqr, Wkr, Wo, bo, x_ro
     linear_fwd(concat_row, Wo, bo, out_row, 1, C, C);
     return 0;
 }
+
+# ---- the modern block's attention (2a.2 QK-norm, 2a.3 gate) --------------------
+# MHA/GQA with either or both of:
+# - QK-norm (gq != 0): an RMSNorm over each head's query and key vectors, with one learned
+#   gain per head dimension shared across heads (OLMo 2, Qwen3), applied after the
+#   projection and before RoPE. A (T, C) query block is (T*nh, hd) rows of head vectors
+#   (heads are contiguous column blocks), so rms_fwd / rms_bwd run per head as is. qraw
+#   (T*C) / kraw (T*Ckv) keep the pre-norm projections and qrs (T*nh) / krs (T*nkv) the
+#   rstd, for the backward.
+# - the attention gate (Wg != 0): each head's output, elementwise, times sigma(x Wg), with
+#   x the block's normed input and no bias, before Wo (Qiu et al. 2025, "Gated Attention
+#   for Large Language Models", arXiv:2505.06708, its best variant). gs (T*C) keeps the
+#   gate values and cpre (T*C) the ungated head outputs, for the backward.
+# The plain attn_fwd / attn_bwd / attn_fwd_row stay the path without the flags.
+fn attn_fwd_m(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x, out, ar, T, C, nh, nkv, pos_kind,
+  gq, gk, qraw, kraw, qrs, krs, Wg, gs, cpre): i64 {
+    var hd = C / nh;
+    var Ckv = nkv * hd;
+    var Qc = _at_Qc(ar);
+    var Kc = _at_Kc(ar, T, C);
+    var Vc = _at_Vc(ar, T, C, Ckv);
+    var Pc = _at_Pc(ar, T, C, Ckv);
+    var concat = _at_concat(ar, T, C, nh, Ckv);
+    if (gq != 0) {
+        qlinear_fwd(x, Wq, bq, qraw, T, C, C);
+        qlinear_fwd(x, Wk, bk, kraw, T, C, Ckv);
+        rms_fwd(qraw, gq, Qc, qrs, T * nh, hd);
+        rms_fwd(kraw, gk, Kc, krs, T * nkv, hd);
+    } else {
+        qlinear_fwd(x, Wq, bq, Qc, T, C, C);
+        qlinear_fwd(x, Wk, bk, Kc, T, C, Ckv);
+    }
+    qlinear_fwd(x, Wv, bv, Vc, T, C, Ckv);
+    if (pos_kind == 1) {
+        rope_apply_fwd(Qc, T, 0, C, nh);
+        rope_apply_fwd(Kc, T, 0, Ckv, nkv);
+    }
+    attn_core_fwd(Qc, Kc, Vc, Pc, concat, T, C, nh, nkv);
+    if (Wg != 0) {
+        qlinear_fwd(x, Wg, 0, gs, T, C, C);
+        sigmoid_fwd(gs, T * C);
+        var i = 0;
+        while (i < T * C) {
+            var c0 = load64(concat + i * 8);
+            store64(cpre + i * 8, c0);
+            store64(concat + i * 8, f64_mul(c0, load64(gs + i * 8)));
+            i = i + 1;
+        }
+    }
+    qlinear_fwd(concat, Wo, bo, out, T, C, C);
+    return 0;
+}
+
+# The backward of attn_fwd_m: as attn_bwd, with the gate's backward after Wo's
+# (accumulating dWg, and dx through x Wg) and the per-head RMSNorm's before the Q/K
+# projections (accumulating dgq / dgk). Scratch: dqn (T*C) / dkn (T*Ckv) for QK-norm,
+# dgz / dgx (T*C each) for the gate.
+fn attn_bwd_m(Wq, Wk, Wv, Wo, x, dout, dx,
+  dWq, dbq, dWk, dbk, dWv, dbv, dWo, dbo, ar, T, C, nh, nkv, pos_kind,
+  gq, gk, dgq, dgk, qraw, kraw, qrs, krs, dqn, dkn, Wg, dWg, gs, cpre, dgz, dgx): i64 {
+    var hd = C / nh;
+    var Ckv = nkv * hd;
+    var Qc = _at_Qc(ar);
+    var Kc = _at_Kc(ar, T, C);
+    var Vc = _at_Vc(ar, T, C, Ckv);
+    var Pc = _at_Pc(ar, T, C, Ckv);
+    var concat = _at_concat(ar, T, C, nh, Ckv);
+    var dconcat = _at_dconcat(ar, T, C, nh, Ckv);
+    var dQ = _at_dQ(ar, T, C, nh, Ckv);
+    var dK = _at_dK(ar, T, C, nh, Ckv);
+    var dV = _at_dV(ar, T, C, nh, Ckv);
+    var dxq = _at_dxq(ar, T, C, nh, Ckv);
+    var dxk = _at_dxk(ar, T, C, nh, Ckv);
+    var dxv = _at_dxv(ar, T, C, nh, Ckv);
+    var dprow = _at_dprow(ar, T, C, nh, Ckv);
+    qlinear_bwd(concat, Wo, dout, dconcat, dWo, dbo, T, C, C);
+    if (Wg != 0) {
+        # gated = cpre * g, g = sigma(z): dcpre = d * g, dz = d * cpre * g * (1 - g)
+        var i = 0;
+        while (i < T * C) {
+            var d = load64(dconcat + i * 8);
+            var g = load64(gs + i * 8);
+            var gg = f64_mul(g, f64_sub(f64_from(1), g));
+            store64(dgz + i * 8, f64_mul(f64_mul(d, load64(cpre + i * 8)), gg));
+            store64(dconcat + i * 8, f64_mul(d, g));
+            i = i + 1;
+        }
+        qlinear_bwd(x, Wg, dgz, dgx, dWg, 0, T, C, C);
+    }
+    attn_core_bwd(Qc, Kc, Vc, Pc, dconcat, dQ, dK, dV, dprow, T, C, nh, nkv);
+    if (pos_kind == 1) {
+        rope_apply_bwd(dQ, T, 0, C, nh);
+        rope_apply_bwd(dK, T, 0, Ckv, nkv);
+    }
+    if (gq != 0) {
+        rms_bwd(qraw, gq, dQ, qrs, dqn, dgq, T * nh, hd);
+        rms_bwd(kraw, gk, dK, krs, dkn, dgk, T * nkv, hd);
+        qlinear_bwd(x, Wq, dqn, dxq, dWq, dbq, T, C, C);
+        qlinear_bwd(x, Wk, dkn, dxk, dWk, dbk, T, C, Ckv);
+    } else {
+        qlinear_bwd(x, Wq, dQ, dxq, dWq, dbq, T, C, C);
+        qlinear_bwd(x, Wk, dK, dxk, dWk, dbk, T, C, Ckv);
+    }
+    qlinear_bwd(x, Wv, dV, dxv, dWv, dbv, T, C, Ckv);
+    var idx = 0;
+    while (idx < T * C) {
+        var s = f64_add(f64_add(load64(dxq + idx * 8), load64(dxk + idx * 8)), load64(dxv + idx * 8));
+        if (Wg != 0) { s = f64_add(s, load64(dgx + idx * 8)); }
+        store64(dx + idx * 8, s);
+        idx = idx + 1;
+    }
+    return 0;
+}
+
+# The cached single row of attn_fwd_m, with the batch path's per-row arithmetic: under
+# QK-norm the query row and the appended K row are normalized in place, then rotated; under
+# the gate the head outputs are multiplied by sigma(x_row Wg). rs: scratch of max(nh, nkv)
+# f64; grow: scratch of C f64.
+fn attn_fwd_row_m(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x_row, out_row,
+  Kc, Vc, prow, concat_row, q_row, pos, C, nh, nkv, pos_kind, gq, gk, rs, Wg, grow): i64 {
+    var hd = C / nh;
+    var Ckv = nkv * hd;
+    var krow = Kc + pos * Ckv * 8;
+    qlinear_fwd(x_row, Wq, bq, q_row, 1, C, C);
+    qlinear_fwd(x_row, Wk, bk, krow, 1, C, Ckv);
+    qlinear_fwd(x_row, Wv, bv, Vc + pos * Ckv * 8, 1, C, Ckv);
+    if (gq != 0) {
+        rms_fwd(q_row, gq, q_row, rs, nh, hd);
+        rms_fwd(krow, gk, krow, rs, nkv, hd);
+    }
+    if (pos_kind == 1) {
+        rope_apply_fwd(q_row, 1, pos, C, nh);
+        rope_apply_fwd(krow, 1, pos, Ckv, nkv);
+    }
+    attn_core_fwd_row(q_row, Kc, Vc, prow, concat_row, pos, C, nh, nkv);
+    if (Wg != 0) {
+        qlinear_fwd(x_row, Wg, 0, grow, 1, C, C);
+        sigmoid_fwd(grow, C);
+        var i = 0;
+        while (i < C) {
+            store64(concat_row + i * 8, f64_mul(load64(concat_row + i * 8), load64(grow + i * 8)));
+            i = i + 1;
+        }
+    }
+    qlinear_fwd(concat_row, Wo, bo, out_row, 1, C, C);
+    return 0;
+}

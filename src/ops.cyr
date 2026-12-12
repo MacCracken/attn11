@@ -89,6 +89,81 @@ fn ln_bwd(x, gamma, dy, mean, rstd, dx, dgamma, dbeta, M, C): i64 {
 }
 
 # ===========================================================================
+# RMSNorm (2a.1, --norm rms). x,y: (M,C); gamma: (C). No mean, no bias:
+#   y = x * rstd * gamma,  rstd = 1/sqrt(mean(x^2) + eps),  eps = 1e-5
+# Caches rstd(M) for the backward (LayerNorm's mean cache is not used).
+# Source: Zhang & Sennrich (2019), "Root Mean Square Layer Normalization",
+# arXiv:1910.07467. The math matches tentib's rmsnorm_fwd / rmsnorm_bwd.
+# ===========================================================================
+fn rms_fwd(x, gamma, y, rstd, M, C): i64 {
+    var eps = f64_div(f64_from(1), f64_from(100000));
+    var m = 0;
+    while (m < M) {
+        var row = x + m * C * 8;
+        var ss = f64_from(0);
+        var i = 0;
+        while (i < C) { var v = load64(row + i * 8); ss = f64_add(ss, f64_mul(v, v)); i = i + 1; }
+        var rs = f64_div(f64_from(1), f64_sqrt(f64_add(f64_div(ss, f64_from(C)), eps)));
+        store64(rstd + m * 8, rs);
+        i = 0;
+        while (i < C) {
+            store64(y + (m * C + i) * 8, f64_mul(f64_mul(load64(row + i * 8), rs), load64(gamma + i * 8)));
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+    return 0;
+}
+
+# dy(M,C) -> dx(M,C), written fresh; accumulate dgamma(C).
+#   dx = rstd * (dxhat - xhat * mean(dxhat * xhat)),  dxhat = dy * gamma,  xhat = x * rstd
+fn rms_bwd(x, gamma, dy, rstd, dx, dgamma, M, C): i64 {
+    var invC = f64_div(f64_from(1), f64_from(C));
+    var m = 0;
+    while (m < M) {
+        var row = x + m * C * 8;
+        var rs = load64(rstd + m * 8);
+        var mdx = f64_from(0);
+        var i = 0;
+        while (i < C) {
+            var dyv = load64(dy + (m * C + i) * 8);
+            var xhat = f64_mul(load64(row + i * 8), rs);
+            mdx = f64_add(mdx, f64_mul(f64_mul(dyv, load64(gamma + i * 8)), xhat));
+            var g_i = dgamma + i * 8;
+            store64(g_i, f64_add(load64(g_i), f64_mul(dyv, xhat)));
+            i = i + 1;
+        }
+        mdx = f64_mul(mdx, invC);
+        i = 0;
+        while (i < C) {
+            var xh = f64_mul(load64(row + i * 8), rs);
+            var dxhat = f64_mul(load64(dy + (m * C + i) * 8), load64(gamma + i * 8));
+            store64(dx + (m * C + i) * 8, f64_mul(rs, f64_sub(dxhat, f64_mul(xh, mdx))));
+            i = i + 1;
+        }
+        m = m + 1;
+    }
+    return 0;
+}
+
+# ===========================================================================
+# Logistic sigmoid in place over n values (2a.3, the attention gate): 1 / (1 + e^-z) for
+# z >= 0, and e^z / (1 + e^z) below 0, so exp never overflows.
+# ===========================================================================
+fn sigmoid1(z): i64 {
+    if (f64_lt(z, f64_from(0)) == 1) {
+        var ez = f64_exp(z);
+        return f64_div(ez, f64_add(f64_from(1), ez));
+    }
+    return f64_div(f64_from(1), f64_add(f64_from(1), f64_exp(f64_sub(f64_from(0), z))));
+}
+fn sigmoid_fwd(x, n): i64 {
+    var i = 0;
+    while (i < n) { store64(x + i * 8, sigmoid1(load64(x + i * 8))); i = i + 1; }
+    return 0;
+}
+
+# ===========================================================================
 # GELU (tanh approximation, as in GPT-2). x,y: length n.
 #   g(x) = 0.5*x*(1 + tanh( c*(x + a*x^3) )),  c=sqrt(2/pi), a=0.044715
 # Source: Hendrycks & Gimpel (2016), "Gaussian Error Linear Units (GELUs)",
@@ -877,5 +952,48 @@ fn ternary_matmul_dx(t, gamma, dy, dx, M, K, N): i64 {
         }
         m = m + 1;
     }
+    return 0;
+}
+
+# ===========================================================================
+# SwiGLU MLP (2a.4, --mlp swiglu): out = W2 (silu(x W1 + b1) * (x W3 + b3)) + b2,
+# silu(z) = z * sigmoid(z). Shazeer (2020), "GLU Variants Improve Transformer",
+# arXiv:2002.05202; the LLaMA MLP (with biases kept, like attn11's other linears).
+# x: (M,C); W1, W3: (C,F); W2: (F,C). Caches for the backward: fc = x W1 + b1 and
+# up = x W3 + b3 (M,F each), and h = silu(fc) * up (M,F), W2's input.
+# ===========================================================================
+fn swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, out, M, C, F): i64 {
+    qlinear_fwd(x, W1, b1, fc, M, C, F);
+    qlinear_fwd(x, W3, b3, up, M, C, F);
+    var i = 0;
+    while (i < M * F) {
+        var z = load64(fc + i * 8);
+        store64(h + i * 8, f64_mul(f64_mul(z, sigmoid1(z)), load64(up + i * 8)));
+        i = i + 1;
+    }
+    qlinear_fwd(h, W2, b2, out, M, F, C);
+    return 0;
+}
+
+# dout(M,C) -> dx(M,C), written fresh; accumulate dW1..db2. With s = sigmoid(fc):
+#   dh = dout W2^T,  dup = dh * fc * s,  dfc = dh * up * s * (1 + fc * (1 - s)).
+# Scratch: dh, dfc, dup (M,F each) and dxs (M,C).
+fn swiglu_bwd(x, W1, W3, W2, dout, dx, dW1, db1, dW3, db3, dW2, db2, fc, up, h,
+  dh, dfc, dup, dxs, M, C, F): i64 {
+    qlinear_bwd(h, W2, dout, dh, dW2, db2, M, F, C);
+    var i = 0;
+    while (i < M * F) {
+        var z = load64(fc + i * 8);
+        var sg = sigmoid1(z);
+        var d = load64(dh + i * 8);
+        store64(dup + i * 8, f64_mul(d, f64_mul(z, sg)));
+        var ds = f64_mul(sg, f64_add(f64_from(1), f64_mul(z, f64_sub(f64_from(1), sg))));
+        store64(dfc + i * 8, f64_mul(f64_mul(d, load64(up + i * 8)), ds));
+        i = i + 1;
+    }
+    qlinear_bwd(x, W1, dfc, dx, dW1, db1, M, C, F);
+    qlinear_bwd(x, W3, dup, dxs, dW3, db3, M, C, F);
+    i = 0;
+    while (i < M * C) { store64(dx + i * 8, f64_add(load64(dx + i * 8), load64(dxs + i * 8))); i = i + 1; }
     return 0;
 }

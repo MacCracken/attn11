@@ -13,7 +13,12 @@
 
 ## Where we are
 
-> **Current (2026-11-09): v1.17.1.** Training dynamics (#1) is nearly done:
+> **Current (2026-12-12): v1.18.0 — the modern block (#2a).** `--norm rms`, `--qk-norm`, `--attn-gate`
+> and `--mlp swiglu` shipped, gradient-checked and decode-identical but not yet measured. Next in #2a:
+> the untied head (2a.5), the measurements (2a.6), the rupantara issue (2a.7). The operator moved #2a
+> ahead of #1's remainder (2026-12-12). The 1.17.1 status follows.
+>
+> **As of 2026-11-09, v1.17.1:** training dynamics (#1) is nearly done:
 > - **wins:** `--optim muon` −4.6 % held-out (X046), and `--init-std 0.08` −2.1 % with Adam (X049);
 > - **losses:** `--optim lion` +6.9 % (X047) and `--optim sf-adam` +2.6 % (X048);
 > - **tuning:** X045 tuned Adam with the knob flags.
@@ -695,7 +700,8 @@ for the native-AMD f64 route.
 > picks any thread below; all are **matched-A/B at the f64 oracle**, X021 protocol
 > (`c4-24-trainA`/`heldB`, held-out bits/byte = the honest metric). Sequencing intent
 > (user, 2026-06-22): **#3 → #1**, which then inform the **#2 / #4** bets with data.
-> **Status (2026-11-09, 1.17.0):** #3 is done (MTP X043 and curriculum X044, both null-or-negative
+> **Status (2026-12-12, 1.18.0):** #2a, the modern block, opened ahead of #1's remainder and shipped four
+> of its five pieces (see #2a below). **Status (2026-11-09, 1.17.0):** #3 is done (MTP X043 and curriculum X044, both null-or-negative
 > at 52 K and kept behind their flags). **#1 is nearly done:** Muon wins (X046, −4.6 %), init 0.08
 > wins with Adam (X049, −2.1 %), and Lion (X047) and schedule-free (X048) lose. The schedule shape and
 > batch size remain.
@@ -757,6 +763,52 @@ for the native-AMD f64 route.
 ### #2 — Architecture variants (matched compute; #1/#3 results inform the picks)
 - GQA/MQA (flag-driven via `--kv-heads`), sliding-window attention, SwiGLU vs GELU MLP,
   tied vs untied embeddings, depth-vs-width at fixed params.
+
+#### #2a — The modern block (opened 2026-12-12, operator ruling)
+
+**Why now, ahead of #1's remainder.** The schedule shape and batch size are still open in #1. The
+operator moved the modern block ahead of them on 2026-12-12, because it is on the critical path to
+llama-architecture import: attn11 proves the block, rupantara extracts its forward (as it did the
+GPT-2 block), and anukulana imports llama on rupantara (its 1.8.x). The agnosticos ML/AI field
+review (`docs/development/ml-landscape-review.md`, §4.2 and §7) records the gap. No repo has
+SwiGLU, QK-norm or gated attention, and only tentib has RMSNorm.
+
+**Decisions** (each flag is opt-in; with no new flag every output is byte-identical to 1.17.1, checked by a golden
+dump of 22 runs plus a save → resume, captured from the 1.17.1 binary before the first change):
+
+- **Scope, like Muon's:** dense MHA/GQA blocks (`--attn-kind mha`, no `--attn-every`), no
+  `--experts`, no `--ternary`, CPU only (not `--gpu`). Learned or RoPE positions, and the AR or
+  diffusion objective. Any other combination is refused with a message.
+- **Layout: every new parameter is appended.** Each block gets an appended "modern tail" after its
+  attention-bias region: QK-norm gains (2 × head dim), then the attention gate (C × C), then
+  SwiGLU's up projection (C × F + F). An untied head (V × C) goes after the final LayerNorm, ahead
+  of the regions a checkpoint does not carry. No existing offset moves.
+- **RMSNorm keeps the LayerNorm slots.** RMSNorm has no bias, so the bias slots stay at their zero
+  init and get no gradient. The parameter count it reports includes them (2C per norm), and the
+  experiments note it.
+- **SwiGLU at matched parameters:** W2 · (silu(x W1) ⊙ (x W3)) with hidden width F = ⌊8C/3⌋, LLaMA's
+  rule, against GELU's 4C. At C = 32 that is 8,362 MLP parameters per block, against GELU's 8,352.
+- **QK-norm:** an RMSNorm over each head's query and key vectors with one learned gain per head
+  dimension, shared across heads (OLMo 2, Qwen3). It is applied before RoPE.
+- **Gated attention:** each head's output times σ(x W_g), elementwise, before W_o, with x the
+  block's normed input and no gate bias. This is the NeurIPS 2025 best-paper form (arXiv
+  2505.06708), which removes attention sinks.
+- **Checkpoint v9:** written only when a modern flag is set. It is one more fixed field, a
+  block-flags bitmask at [24], after the objective [22] and ternary [23]. Every other model still
+  writes v5–v8 byte-identical.
+
+**Bites** (each ends with its op grad check, a full-model grad check, the cached decode
+bit-identical to the batch forward, the suite green, the golden dump identical, lint clean):
+
+| Bite | Content | Flag |
+|---|---|---|
+| 2a.1 ✅ | RMSNorm at all three norm sites, the v9 checkpoint field (shipped in 1.18.0) | `--norm rms` |
+| 2a.2 ✅ | QK-norm (shipped in 1.18.0) | `--qk-norm` |
+| 2a.3 ✅ | Gated attention (shipped in 1.18.0) | `--attn-gate` |
+| 2a.4 ✅ | SwiGLU MLP (shipped in 1.18.0) | `--mlp swiglu` |
+| 2a.5 | Untied LM head | `--untied-head` |
+| 2a.6 | Measurements at the X021 protocol (held-out bits/byte, 3 seeds), each flag and all together, under Adam and Muon; the X-series entries | — |
+| 2a.7 | Docs, CHANGELOG, state; a rupantara issue listing the forward leaves to extract | — |
 
 ### #4 — VAR / next-scale image generation (the big lift)
 - Reuse the i64/f64 thesis on a new modality: predict the next *scale* (vs next token) —

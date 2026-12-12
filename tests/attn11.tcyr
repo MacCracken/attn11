@@ -145,6 +145,83 @@ fn test_layernorm(): i64 {
     return 0;
 }
 
+# 2a.1 RMSNorm: dx and dgamma against central differences of <dy, rms(x)>.
+fn rms_loss(x, g, y, rstd, dy, M, C): i64 { rms_fwd(x, g, y, rstd, M, C); return dotsum(dy, y, M * C); }
+fn test_rmsnorm(): i64 {
+    var M = 3; var C = 6;
+    var x = t_alloc(M * C); var g = t_alloc(C);
+    var y = t_alloc(M * C); var dy = t_alloc(M * C); var rstd = t_alloc(M);
+    t_randn(x, M * C, f64_from(1)); t_randn(g, C, f64_from(1)); t_randn(dy, M * C, f64_from(1));
+    var dx = t_alloc(M * C); var dg = t_alloc(C);
+    rms_fwd(x, g, y, rstd, M, C);
+    rms_bwd(x, g, dy, rstd, dx, dg, M, C);
+    var eps = _eps(); var te = f64_mul(f64_from(2), eps);
+    var ndx = t_alloc(M * C); var i = 0;
+    while (i < M * C) {
+        var o = load64(x + i * 8);
+        store64(x + i * 8, f64_add(o, eps)); var lp = rms_loss(x, g, y, rstd, dy, M, C);
+        store64(x + i * 8, f64_sub(o, eps)); var lm = rms_loss(x, g, y, rstd, dy, M, C);
+        store64(x + i * 8, o); store64(ndx + i * 8, f64_div(f64_sub(lp, lm), te)); i = i + 1;
+    }
+    var ndg = t_alloc(C); i = 0;
+    while (i < C) {
+        var o = load64(g + i * 8);
+        store64(g + i * 8, f64_add(o, eps)); var lp = rms_loss(x, g, y, rstd, dy, M, C);
+        store64(g + i * 8, f64_sub(o, eps)); var lm = rms_loss(x, g, y, rstd, dy, M, C);
+        store64(g + i * 8, o); store64(ndg + i * 8, f64_div(f64_sub(lp, lm), te)); i = i + 1;
+    }
+    check("rmsnorm dx", dx, ndx, M * C, 100000);
+    check("rmsnorm dgamma", dg, ndg, C, 100000);
+    return 0;
+}
+
+# 2a.4 SwiGLU: dx and every weight and bias against central differences of <dy, swiglu(x)>.
+var sg_fc = 0; var sg_up = 0; var sg_h = 0;
+fn sg_loss(x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F): i64 {
+    swiglu_fwd(x, W1, b1, W3, b3, W2, b2, sg_fc, sg_up, sg_h, y, M, C, F);
+    return dotsum(dy, y, M * C);
+}
+fn sg_ng(p, np, n, x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F): i64 {
+    var eps = _eps(); var te = f64_mul(f64_from(2), eps); var i = 0;
+    while (i < n) {
+        var o = load64(p + i * 8);
+        store64(p + i * 8, f64_add(o, eps)); var lp = sg_loss(x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+        store64(p + i * 8, f64_sub(o, eps)); var lm = sg_loss(x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+        store64(p + i * 8, o); store64(np + i * 8, f64_div(f64_sub(lp, lm), te)); i = i + 1;
+    }
+    return 0;
+}
+fn test_swiglu(): i64 {
+    var M = 3; var C = 4; var F = 5;
+    var x = t_alloc(M * C); var W1 = t_alloc(C * F); var b1 = t_alloc(F);
+    var W3 = t_alloc(C * F); var b3 = t_alloc(F); var W2 = t_alloc(F * C); var b2 = t_alloc(C);
+    var y = t_alloc(M * C); var dy = t_alloc(M * C);
+    t_randn(x, M * C, f64_from(1)); t_randn(W1, C * F, f64_from(1)); t_randn(b1, F, f64_from(1));
+    t_randn(W3, C * F, f64_from(1)); t_randn(b3, F, f64_from(1)); t_randn(W2, F * C, f64_from(1));
+    t_randn(b2, C, f64_from(1)); t_randn(dy, M * C, f64_from(1));
+    sg_fc = t_alloc(M * F); sg_up = t_alloc(M * F); sg_h = t_alloc(M * F);
+    var dx = t_alloc(M * C); var dW1 = t_alloc(C * F); var db1 = t_alloc(F);
+    var dW3 = t_alloc(C * F); var db3 = t_alloc(F); var dW2 = t_alloc(F * C); var db2 = t_alloc(C);
+    var dh = t_alloc(M * F); var dfc = t_alloc(M * F); var dup = t_alloc(M * F); var dxs = t_alloc(M * C);
+    swiglu_fwd(x, W1, b1, W3, b3, W2, b2, sg_fc, sg_up, sg_h, y, M, C, F);
+    swiglu_bwd(x, W1, W3, W2, dy, dx, dW1, db1, dW3, db3, dW2, db2, sg_fc, sg_up, sg_h, dh, dfc, dup, dxs, M, C, F);
+    var ndx = t_alloc(M * C); sg_ng(x, ndx, M * C, x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+    var nW1 = t_alloc(C * F); sg_ng(W1, nW1, C * F, x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+    var nb1 = t_alloc(F); sg_ng(b1, nb1, F, x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+    var nW3 = t_alloc(C * F); sg_ng(W3, nW3, C * F, x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+    var nb3 = t_alloc(F); sg_ng(b3, nb3, F, x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+    var nW2 = t_alloc(F * C); sg_ng(W2, nW2, F * C, x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+    var nb2 = t_alloc(C); sg_ng(b2, nb2, C, x, W1, b1, W3, b3, W2, b2, y, dy, M, C, F);
+    check("swiglu dx", dx, ndx, M * C, 100000);
+    check("swiglu dW1", dW1, nW1, C * F, 100000);
+    check("swiglu db1", db1, nb1, F, 100000);
+    check("swiglu dW3", dW3, nW3, C * F, 100000);
+    check("swiglu db3", db3, nb3, F, 100000);
+    check("swiglu dW2", dW2, nW2, F * C, 100000);
+    check("swiglu db2", db2, nb2, C, 100000);
+    return 0;
+}
+
 fn gelu_loss(x, y, dy, n): i64 { gelu_fwd(x, y, n); return dotsum(dy, y, n); }
 fn test_gelu(): i64 {
     var n = 12;
@@ -995,6 +1072,199 @@ fn test_model(): i64 {
     check("model dtokemb", aTok, nTok, n_tok, 10000);
     check("model dposemb", aPos, nPos, T * C, 10000);
     check("model dlnf_g", aLnf, nLnf, C, 10000);
+    return 0;
+}
+
+# 2a.1: the full model under --norm rms. The three norms run RMSNorm (gain only), so
+# their bias slots must get exactly zero gradient; every checked block agrees with
+# central differences.
+fn test_model_rms(): i64 {
+    g_norm_kind = 1;
+    var V = 5; var C = 4; var T = 3; var nh = 2; var NL = 2;
+    model_init(V, C, T, nh, nh, NL, 1, f64_from(0), 1);
+    store64(A_tokens + 0, 1); store64(A_tokens + 8, 3); store64(A_tokens + 16, 0);
+    store64(A_targets + 0, 3); store64(A_targets + 8, 0); store64(A_targets + 16, 4);
+    model_forward(); model_zero_grads(); model_backward();
+    var Cc = C * C; var n_tok = V * C;
+    var aWq0 = t_alloc(Cc); t_copy(aWq0, GL(0, _o_Wq()), Cc);
+    var aWp1 = t_alloc(C * g_F); t_copy(aWp1, GL(1, _o_Wproj()), C * g_F);
+    var aG1 = t_alloc(C); t_copy(aG1, GL(0, _o_ln1g()), C);
+    var aG2 = t_alloc(C); t_copy(aG2, GL(1, _o_ln2g()), C);
+    var aGf = t_alloc(C); t_copy(aGf, G_lnfg(), C);
+    var aTok = t_alloc(n_tok); t_copy(aTok, G_tokemb(), n_tok);
+    var zb = 0; var L = 0;
+    while (L < NL) {
+        var i = 0;
+        while (i < C) {
+            if (load64(GL(L, _o_ln1b()) + i * 8) != 0) { zb = zb + 1; }
+            if (load64(GL(L, _o_ln2b()) + i * 8) != 0) { zb = zb + 1; }
+            i = i + 1;
+        }
+        L = L + 1;
+    }
+    var j = 0;
+    while (j < C) { if (load64(G_lnfb() + j * 8) != 0) { zb = zb + 1; } j = j + 1; }
+    assert(zb == 0, "rms: the norm bias slots get no gradient");
+    var nWq0 = t_alloc(Cc); model_ng(PL(0, _o_Wq()), nWq0, Cc);
+    var nWp1 = t_alloc(C * g_F); model_ng(PL(1, _o_Wproj()), nWp1, C * g_F);
+    var nG1 = t_alloc(C); model_ng(PL(0, _o_ln1g()), nG1, C);
+    var nG2 = t_alloc(C); model_ng(PL(1, _o_ln2g()), nG2, C);
+    var nGf = t_alloc(C); model_ng(P_lnfg(), nGf, C);
+    var nTok = t_alloc(n_tok); model_ng(P_tokemb(), nTok, n_tok);
+    check("rms model L0 dWq", aWq0, nWq0, Cc, 10000);
+    check("rms model L1 dWproj", aWp1, nWp1, C * g_F, 10000);
+    check("rms model L0 dln1_g", aG1, nG1, C, 10000);
+    check("rms model L1 dln2_g", aG2, nG2, C, 10000);
+    check("rms model dlnf_g", aGf, nGf, C, 10000);
+    check("rms model dtokemb", aTok, nTok, n_tok, 10000);
+    g_norm_kind = 0;
+    return 0;
+}
+
+# 2a.2: the full model under --qk-norm — the query/key gains, the projections the norm
+# sits after (and the bias it normalizes), the embeddings — against central differences.
+# Run with learned positions at MHA, and with coupled RoPE at MQA (the norm runs before
+# the rotation and on the one shared K/V head).
+#
+# FD step 1e-5, not the default 1e-4. QK-norm divides each head's query/key by its RMS, and
+# at the 0.02 init that RMS is small, so the loss is sharply curved in Wq/Wk (curvature
+# ~ 1/rms^2) and central differences carry an eps^2 truncation error. Measured 2026-12-12
+# (MQA + RoPE, dWq, x86_64): maxrel 4.6e-2 at eps 1e-3, 4.8e-4 at 1e-4, 4.8e-6 at 1e-5,
+# 4.2e-6 at 1e-6 and 1e-7 — falling 100x per decade, then a roundoff floor. That is the
+# truncation signature of a correct gradient (a wrong one leaves a floor that no eps moves),
+# so the gate keeps its 1e-4 tolerance at the eps where the truncation is gone.
+fn model_ng_e(p, np, n, eps): i64 {
+    var te = f64_mul(f64_from(2), eps); var i = 0;
+    while (i < n) {
+        var o = load64(p + i * 8);
+        store64(p + i * 8, f64_add(o, eps)); var lp = model_forward();
+        store64(p + i * 8, f64_sub(o, eps)); var lm = model_forward();
+        store64(p + i * 8, o); store64(np + i * 8, f64_div(f64_sub(lp, lm), te)); i = i + 1;
+    }
+    return 0;
+}
+fn _model_qkn_check(tag, C, nh, nkv, pk, seed): i64 {
+    var V = 5; var T = 3; var NL = 2;
+    model_init_arch(V, C, T, nh, nkv, NL, 1, f64_from(0), seed, 0, 0, pk, 0);
+    store64(A_tokens + 0, 1); store64(A_tokens + 8, 3); store64(A_tokens + 16, 0);
+    store64(A_targets + 0, 3); store64(A_targets + 8, 0); store64(A_targets + 16, 4);
+    model_forward(); model_zero_grads(); model_backward();
+    var hd = C / nh; var Cc = C * C; var CK = C * _Ckv(); var n_tok = V * C;
+    var aWq = t_alloc(Cc); t_copy(aWq, GL(0, _o_Wq()), Cc);
+    var aWk = t_alloc(CK); t_copy(aWk, GL(1, _o_Wk()), CK);
+    var aBq = t_alloc(C); t_copy(aBq, G_bq(0), C);
+    var aGq = t_alloc(hd); t_copy(aGq, GL(0, _o_qgain()), hd);
+    var aGk = t_alloc(hd); t_copy(aGk, GL(1, _o_kgain()), hd);
+    var aTok = t_alloc(n_tok); t_copy(aTok, G_tokemb(), n_tok);
+    var e5 = f64_div(f64_from(1), f64_from(100000));
+    var nWq = t_alloc(Cc); model_ng_e(PL(0, _o_Wq()), nWq, Cc, e5);
+    var nWk = t_alloc(CK); model_ng_e(PL(1, _o_Wk()), nWk, CK, e5);
+    var nBq = t_alloc(C); model_ng_e(P_bq(0), nBq, C, e5);
+    var nGq = t_alloc(hd); model_ng_e(PL(0, _o_qgain()), nGq, hd, e5);
+    var nGk = t_alloc(hd); model_ng_e(PL(1, _o_kgain()), nGk, hd, e5);
+    var nTok = t_alloc(n_tok); model_ng_e(P_tokemb(), nTok, n_tok, e5);
+    check(tag, aWq, nWq, Cc, 10000);
+    check(tag, aWk, nWk, CK, 10000);
+    check(tag, aBq, nBq, C, 10000);
+    check(tag, aGq, nGq, hd, 10000);
+    check(tag, aGk, nGk, hd, 10000);
+    check(tag, aTok, nTok, n_tok, 10000);
+    return 0;
+}
+fn test_model_qkn(): i64 {
+    g_qk_norm = 1;
+    _model_qkn_check("qkn model (mha, learned)", 4, 2, 2, 0, 1);
+    _model_qkn_check("qkn model (mqa, rope)", 8, 2, 1, 1, 2);
+    g_norm_kind = 1;
+    _model_qkn_check("qkn + rms model (gqa, rope)", 16, 4, 2, 1, 3);
+    g_norm_kind = 0;
+    g_qk_norm = 0;
+    return 0;
+}
+
+# 2a.3: the full model under --attn-gate — the gate weight in both blocks, the projections
+# around it, the embeddings — against central differences, at init std 0.3 and the default
+# step 1e-4. At the 0.02 init the gated model's gradients are tiny (max |dWq| 2.4e-6), so
+# double-precision roundoff, which grows as the step shrinks, swamps their relative error:
+# measured 2026-12-12 (MHA, dWq) maxrel 7.7e-7 / 1.6e-5 / 1.0e-4 / 1.0e-3 at eps 1e-3 /
+# 1e-4 / 1e-5 / 1e-6, and with QK-norm stacked on (dWg, layer 1) 2.6e-5 / 4.9e-5 / 2.0e-4 —
+# roundoff, not a wrong gradient. The larger init lifts the gradients and also softens
+# QK-norm's 1/rms^2 curvature, so one step suits every block.
+fn _model_gate_check(tag, C, nh, nkv, pk, seed): i64 {
+    var V = 5; var T = 3; var NL = 2;
+    g_init_std = f64_div(f64_from(3), f64_from(10));
+    model_init_arch(V, C, T, nh, nkv, NL, 1, f64_from(0), seed, 0, 0, pk, 0);
+    g_init_std = 0;
+    store64(A_tokens + 0, 1); store64(A_tokens + 8, 3); store64(A_tokens + 16, 0);
+    store64(A_targets + 0, 3); store64(A_targets + 8, 0); store64(A_targets + 16, 4);
+    model_forward(); model_zero_grads(); model_backward();
+    var Cc = C * C; var n_tok = V * C;
+    var aG0 = t_alloc(Cc); t_copy(aG0, GL(0, _o_gate()), Cc);
+    var aG1 = t_alloc(Cc); t_copy(aG1, GL(1, _o_gate()), Cc);
+    var aWq = t_alloc(Cc); t_copy(aWq, GL(0, _o_Wq()), Cc);
+    var aWo = t_alloc(Cc); t_copy(aWo, GL(1, _o_Wo()), Cc);
+    var aTok = t_alloc(n_tok); t_copy(aTok, G_tokemb(), n_tok);
+    var nG0 = t_alloc(Cc); model_ng(PL(0, _o_gate()), nG0, Cc);
+    var nG1 = t_alloc(Cc); model_ng(PL(1, _o_gate()), nG1, Cc);
+    var nWq = t_alloc(Cc); model_ng(PL(0, _o_Wq()), nWq, Cc);
+    var nWo = t_alloc(Cc); model_ng(PL(1, _o_Wo()), nWo, Cc);
+    var nTok = t_alloc(n_tok); model_ng(P_tokemb(), nTok, n_tok);
+    assert(t_any_nonzero(aG0, Cc) == 1, "the gate weight gets a gradient");
+    check(tag, aG0, nG0, Cc, 10000);
+    check(tag, aG1, nG1, Cc, 10000);
+    check(tag, aWq, nWq, Cc, 10000);
+    check(tag, aWo, nWo, Cc, 10000);
+    check(tag, aTok, nTok, n_tok, 10000);
+    return 0;
+}
+fn t_any_nonzero(p, n): i64 {
+    var i = 0;
+    while (i < n) { if (load64(p + i * 8) != 0) { return 1; } i = i + 1; }
+    return 0;
+}
+fn test_model_gate(): i64 {
+    g_attn_gate = 1;
+    _model_gate_check("gate model (mha, learned)", 4, 2, 2, 0, 1);
+    _model_gate_check("gate model (gqa, learned)", 8, 4, 2, 0, 2);
+    g_qk_norm = 1; g_norm_kind = 1;
+    _model_gate_check("gate + qkn + rms model (mqa, rope)", 8, 2, 1, 1, 3);
+    g_qk_norm = 0; g_norm_kind = 0;
+    g_attn_gate = 0;
+    return 0;
+}
+
+# 2a.4: the full model under --mlp swiglu — W1 (the gate, at Wfc), W3 and b3 (the tail), W2
+# (at Wproj), and the embeddings — against central differences at the default step.
+fn _model_swiglu_check(tag, C, nh, nkv, pk, seed): i64 {
+    var V = 5; var T = 3; var NL = 2;
+    model_init_arch(V, C, T, nh, nkv, NL, 1, f64_from(0), seed, 0, 0, pk, 0);
+    store64(A_tokens + 0, 1); store64(A_tokens + 8, 3); store64(A_tokens + 16, 0);
+    store64(A_targets + 0, 3); store64(A_targets + 8, 0); store64(A_targets + 16, 4);
+    model_forward(); model_zero_grads(); model_backward();
+    var F = g_F; var CF = C * F; var n_tok = V * C;
+    var aW1 = t_alloc(CF); t_copy(aW1, GL(0, _o_Wfc()), CF);
+    var aW3 = t_alloc(CF); t_copy(aW3, GL(1, _o_up()), CF);
+    var ab3 = t_alloc(F); t_copy(ab3, GL(0, _o_b3()), F);
+    var aW2 = t_alloc(CF); t_copy(aW2, GL(1, _o_Wproj()), CF);
+    var aTok = t_alloc(n_tok); t_copy(aTok, G_tokemb(), n_tok);
+    var nW1 = t_alloc(CF); model_ng(PL(0, _o_Wfc()), nW1, CF);
+    var nW3 = t_alloc(CF); model_ng(PL(1, _o_up()), nW3, CF);
+    var nb3 = t_alloc(F); model_ng(PL(0, _o_b3()), nb3, F);
+    var nW2 = t_alloc(CF); model_ng(PL(1, _o_Wproj()), nW2, CF);
+    var nTok = t_alloc(n_tok); model_ng(P_tokemb(), nTok, n_tok);
+    assert(t_any_nonzero(aW3, CF) == 1, "W3 gets a gradient");
+    check(tag, aW1, nW1, CF, 10000);
+    check(tag, aW3, nW3, CF, 10000);
+    check(tag, ab3, nb3, F, 10000);
+    check(tag, aW2, nW2, CF, 10000);
+    check(tag, aTok, nTok, n_tok, 10000);
+    return 0;
+}
+fn test_model_swiglu(): i64 {
+    g_mlp_kind = 1;
+    _model_swiglu_check("swiglu model (mha, learned)", 6, 2, 2, 0, 1);
+    _model_swiglu_check("swiglu model (gqa, rope)", 8, 4, 2, 1, 2);
+    g_mlp_kind = 0;
     return 0;
 }
 
@@ -2816,6 +3086,242 @@ fn test_kv_rope(): i64 {
     return 0;
 }
 
+# 2a.1 gate: under --norm rms the cached decode must stay bit-identical to the uncached
+# forward — MHA, GQA, MQA and coupled RoPE.
+fn test_kv_rms(): i64 {
+    g_norm_kind = 1;
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MHA
+    _gen_bits(16, 6, 4, 2, 2, 0, 0, 0, 0, 1, 1, 1, 18);   # GQA
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MQA
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # coupled RoPE
+    g_norm_kind = 0;
+    return 0;
+}
+
+# 2a.2 gate: under --qk-norm the cached decode stays bit-identical to the uncached
+# forward — MHA, GQA, MQA, coupled RoPE, and with RMSNorm too.
+fn test_kv_qkn(): i64 {
+    g_qk_norm = 1;
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MHA
+    _gen_bits(16, 6, 4, 2, 2, 0, 0, 0, 0, 1, 1, 1, 18);   # GQA
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MQA
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # coupled RoPE
+    g_norm_kind = 1;
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # + RMSNorm, MQA, RoPE
+    g_norm_kind = 0;
+    g_qk_norm = 0;
+    return 0;
+}
+
+# 2a.3 gate: under --attn-gate the cached decode stays bit-identical to the uncached
+# forward — MHA, GQA, MQA, coupled RoPE, and the three flags together.
+fn test_kv_gate(): i64 {
+    g_attn_gate = 1;
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MHA
+    _gen_bits(16, 6, 4, 2, 2, 0, 0, 0, 0, 1, 1, 1, 18);   # GQA
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MQA
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # coupled RoPE
+    g_qk_norm = 1; g_norm_kind = 1;
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # + QK-norm + RMSNorm, MQA, RoPE
+    g_qk_norm = 0; g_norm_kind = 0;
+    g_attn_gate = 0;
+    return 0;
+}
+
+# 2a.4 gate: under --mlp swiglu the cached decode stays bit-identical to the uncached
+# forward — MHA, GQA, MQA, coupled RoPE, and all four flags together.
+fn test_kv_swiglu(): i64 {
+    g_mlp_kind = 1;
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MHA
+    _gen_bits(16, 6, 4, 2, 2, 0, 0, 0, 0, 1, 1, 1, 18);   # GQA
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MQA
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # coupled RoPE
+    g_attn_gate = 1; g_qk_norm = 1; g_norm_kind = 1;
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # the full modern block, MQA, RoPE
+    g_attn_gate = 0; g_qk_norm = 0; g_norm_kind = 0;
+    g_mlp_kind = 0;
+    return 0;
+}
+
+# 2a.4: SwiGLU sets F = floor(8C/3), keeps the MLP at about GELU's parameter count (W3 + b3
+# in the tail, after the gate weight), survives a v9 round trip, and Muon covers W3 and Wg.
+fn test_ckpt_swiglu(): i64 {
+    var V = build_corpus();
+    model_init(V, 32, 4, 4, 2, 2, 1, f64_from(0), 31);
+    var np0 = g_NP;
+    g_mlp_kind = 1;
+    model_init(V, 32, 4, 4, 2, 2, 1, f64_from(0), 31);
+    assert(g_F == 85, "SwiGLU's F is floor(8C/3) = 85 at C = 32");
+    assert(g_NP == np0 + 2 * (8362 - 8352), "the MLP is 8,362 parameters a block against GELU's 8,352");
+    assert(g_gelu_cache == 0, "no GELU tanh cache under SwiGLU");
+    g_attn_gate = 1;
+    model_init(V, 32, 4, 4, 2, 2, 1, f64_from(0), 31);
+    assert(_o_up() == _o_gate() + 32 * 32, "W3 follows the gate weight");
+    assert(_o_b3() == _o_up() + 32 * 85, "b3 follows W3");
+    assert(muon_init() == 2 * 8, "Muon covers Wg and W3 too: 8 matrices a block");
+    g_optim = 0;
+    var sz = ckpt_size();
+    var ck = alloc(sz); ckpt_serialize(ck);
+    assert(load64(ck + 24 * 8) == (MB_GATE() | MB_SWIGLU()), "v9 records the gate and SwiGLU bits");
+    var w0 = load64(PL(1, _o_up()) + 41 * 8);
+    g_mlp_kind = 0; g_attn_gate = 0;
+    model_init(V, 32, 4, 4, 2, 2, 1, f64_from(0), 99);
+    assert(ckpt_load_buf(ck, sz) == 0, "the SwiGLU checkpoint loads");
+    assert((g_mlp_kind == 1) && (g_F == 85), "and restores SwiGLU and its width");
+    assert(load64(PL(1, _o_up()) + 41 * 8) == w0, "and W3");
+    store64(ck + 24 * 8, MB_GATE());
+    assert(ckpt_load_buf(ck, sz) == (0 - 10), "flags without the bit mismatch the parameter count (-10)");
+    g_mlp_kind = 0; g_attn_gate = 0;
+    return 0;
+}
+
+# 2a.4: the SwiGLU buffers and the narrower F are in the pre-flight (C = 64, T = 16).
+fn test_alloc_accounting_swiglu(): i64 {
+    g_mlp_kind = 1;
+    var used0 = alloc_used();
+    model_init(5, 64, 16, 4, 2, 2, 1, f64_from(0), 4);
+    var delta = alloc_used() - used0;
+    var predicted = model_alloc_bytes(5, 64, 16, 4, 2, 2, g_NP)
+    + model_alloc_modern_bytes(64, 16, 4, 2, 2, MB_SWIGLU()) + _gcache();
+    g_mlp_kind = 0;
+    assert(delta >= predicted, "swiglu: the pre-flight never under-predicts model_init");
+    assert(delta <= predicted + 8192, "swiglu: the pre-flight tracks model_init (buffers counted)");
+    return 0;
+}
+
+# 2a.3: the gate weight follows the QK-norm gains in the tail, adds NL*C*C parameters, is
+# drawn from its own stream (every base weight equals the no-flag model's), and survives a
+# v9 round trip.
+fn test_ckpt_gate(): i64 {
+    var V = build_corpus();
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 31);
+    var np0 = g_NP; var wq0 = load64(PL(1, _o_Wq()) + 5 * 8); var wo0 = load64(PL(0, _o_Wo()) + 9 * 8);
+    var tok0 = load64(P_tokemb() + 3 * 8);
+    g_attn_gate = 1; g_qk_norm = 1;
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 31);
+    assert(g_NP == np0 + 2 * (2 * 4 + 16 * 16), "gate + qk-norm add NL * (2 * hd + C * C) parameters");
+    assert(_o_gate() == _o_qgain() + 8, "the gate weight follows the QK-norm gains");
+    assert(load64(PL(1, _o_Wq()) + 5 * 8) == wq0, "base Wq equals the no-flag model's");
+    assert(load64(PL(0, _o_Wo()) + 9 * 8) == wo0, "base Wo equals the no-flag model's");
+    assert(load64(P_tokemb() + 3 * 8) == tok0, "the embeddings equal the no-flag model's");
+    assert(t_any_nonzero(PL(1, _o_gate()), 256) == 1, "the gate weight is drawn");
+    var sz = ckpt_size();
+    var ck = alloc(sz); ckpt_serialize(ck);
+    assert(load64(ck + 24 * 8) == (MB_QKN() | MB_GATE()), "v9 records the QK-norm and gate bits");
+    var w0 = load64(PL(1, _o_gate()) + 17 * 8);
+    g_attn_gate = 0; g_qk_norm = 0;
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 99);
+    assert(ckpt_load_buf(ck, sz) == 0, "the gate checkpoint loads");
+    assert((g_attn_gate == 1) && (g_qk_norm == 1), "and restores both flags");
+    assert(load64(PL(1, _o_gate()) + 17 * 8) == w0, "and the gate weight");
+    g_attn_gate = 0; g_qk_norm = 0;
+    return 0;
+}
+
+# 2a.3: the gate buffers are in the pre-flight (C = 64, T = 16).
+fn test_alloc_accounting_gate(): i64 {
+    g_attn_gate = 1;
+    var used0 = alloc_used();
+    model_init(5, 64, 16, 4, 2, 2, 1, f64_from(0), 4);
+    var delta = alloc_used() - used0;
+    var predicted = model_alloc_bytes(5, 64, 16, 4, 2, 2, g_NP)
+    + model_alloc_modern_bytes(64, 16, 4, 2, 2, MB_GATE()) + _gcache();
+    g_attn_gate = 0;
+    assert(delta >= predicted, "gate: the pre-flight never under-predicts model_init");
+    assert(delta <= predicted + 8192, "gate: the pre-flight tracks model_init (buffers counted)");
+    return 0;
+}
+
+# 2a.2: the QK-norm gains sit in each block's tail after the bias region (no existing
+# offset moves), start at 1, add NL*2*hd parameters, and survive a v9 round trip; a v9
+# whose flags drop the bit no longer matches its parameter count (-10).
+fn test_ckpt_qkn(): i64 {
+    var V = build_corpus();
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 31);
+    var np0 = g_NP; var wo0 = _o_Wo(); var bo0 = _o_bo();
+    g_qk_norm = 1;
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 31);
+    assert(g_NP == np0 + 2 * 2 * 4, "qk-norm adds NL * 2 * hd parameters");
+    assert((_o_Wo() == wo0) && (_o_bo() == bo0), "no existing offset moves");
+    assert(_o_qgain() == bo0 + 16, "the gains start after the attention biases");
+    assert(load64(PL(1, _o_kgain()) + 3 * 8) == f64_from(1), "the gains start at 1");
+    var sz = ckpt_size();
+    var ck = alloc(sz); ckpt_serialize(ck);
+    assert(load64(ck + 24 * 8) == MB_QKN(), "v9 records the QK-norm bit");
+    store64(PL(1, _o_kgain()) + 8, f64_from(3));
+    ckpt_serialize(ck);
+    g_qk_norm = 0;
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 99);
+    assert(ckpt_load_buf(ck, sz) == 0, "the qk-norm checkpoint loads");
+    assert(g_qk_norm == 1, "and restores QK-norm");
+    assert(load64(PL(1, _o_kgain()) + 8) == f64_from(3), "and the gains");
+    store64(ck + 24 * 8, MB_RMS());
+    assert(ckpt_load_buf(ck, sz) == (0 - 10), "flags without the bit mismatch the parameter count (-10)");
+    g_qk_norm = 0;
+    return 0;
+}
+
+# 2a.2: the QK-norm buffers are in the pre-flight (C = 64, T = 16, so they dwarf the 8 KiB
+# slack a dropped term could hide in).
+fn test_alloc_accounting_qkn(): i64 {
+    g_qk_norm = 1;
+    var used0 = alloc_used();
+    model_init(5, 64, 16, 4, 2, 2, 1, f64_from(0), 4);
+    var delta = alloc_used() - used0;
+    var predicted = model_alloc_bytes(5, 64, 16, 4, 2, 2, g_NP)
+    + model_alloc_modern_bytes(64, 16, 4, 2, 2, MB_QKN()) + _gcache();
+    g_qk_norm = 0;
+    assert(delta >= predicted, "qk-norm: the pre-flight never under-predicts model_init");
+    assert(delta <= predicted + 8192, "qk-norm: the pre-flight tracks model_init (buffers counted)");
+    return 0;
+}
+
+# 2a.1: a --norm rms model saves as v9 (block flags at [24]) and restores the flag; a v9
+# with no known flag (-51) or outside dense MHA/GQA (-52) is refused; the GPT-2 block
+# still writes v5.
+fn test_ckpt_rms(): i64 {
+    var V = build_corpus();
+    model_init(V, 16, 4, 2, 2, 1, 1, f64_from(0), 31);
+    assert(CKPT_VER() == 5, "the GPT-2 block still writes v5");
+    g_norm_kind = 1;
+    model_init(V, 16, 4, 2, 2, 1, 1, f64_from(0), 31);
+    var sz = ckpt_size();
+    var ck = alloc(sz); ckpt_serialize(ck);
+    assert(load64(ck + 8) == 9, "a --norm rms model writes v9");
+    assert(load64(ck + 24 * 8) == MB_RMS(), "v9 records the RMSNorm bit at [24]");
+    var w0 = load64(g_params + 7 * 8);
+    g_norm_kind = 0;
+    model_init(V, 16, 4, 2, 2, 1, 1, f64_from(0), 99);
+    assert(ckpt_load_buf(ck, sz) == 0, "the v9 checkpoint loads");
+    assert(g_norm_kind == 1, "and restores RMSNorm");
+    assert(load64(g_params + 7 * 8) == w0, "and its weights");
+    store64(ck + 24 * 8, 0);
+    assert(ckpt_load_buf(ck, sz) == (0 - 51), "v9 with no flag set is refused (-51)");
+    store64(ck + 24 * 8, 1024);
+    assert(ckpt_load_buf(ck, sz) == (0 - 51), "v9 with an unknown flag is refused (-51)");
+    store64(ck + 24 * 8, MB_RMS());
+    store64(ck + 20 * 8, 2);
+    assert(ckpt_load_buf(ck, sz) == (0 - 52), "v9 with experts is refused (-52)");
+    g_norm_kind = 0;
+    return 0;
+}
+
+# 2a.1: the modern-block flags fit only uniform dense MHA/GQA blocks.
+fn test_modern_scope(): i64 {
+    var V = build_corpus();
+    g_norm_kind = 1;
+    model_init(V, 16, 4, 2, 1, 1, 1, f64_from(0), 3);
+    assert(modern_scope_ok() == 0, "rms fits an MQA block");
+    model_init_arch(V, 16, 4, 2, 2, 1, 1, f64_from(0), 3, 1, 8, 0, 0);
+    assert(modern_scope_ok() == (0 - 1), "rms does not fit an MLA block");
+    model_init_moe(V, 16, 4, 2, 2, 1, 1, f64_from(0), 3, 0, 0, 0, 0, 2, 1);
+    assert(modern_scope_ok() == (0 - 1), "rms does not fit MoE");
+    g_norm_kind = 0;
+    model_init_arch(V, 16, 4, 2, 2, 1, 1, f64_from(0), 3, 1, 8, 0, 0);
+    assert(modern_scope_ok() == 0, "no flag: any block fits");
+    return 0;
+}
+
 # M12 increment-5 gate: MLA + decoupled RoPE cached decode must be BIT-IDENTICAL
 # to the uncached reference. The cache holds the latent c AND the shared rope key
 # kr; each is rotated per absolute position on read, the latents up-projected to
@@ -3643,6 +4149,8 @@ fn main(): i64 {
     test_group("ops grad-check");
     test_linear();
     test_layernorm();
+    test_rmsnorm();
+    test_swiglu();
     test_gelu();
     test_gelu_t();
     test_softmax_xent();
@@ -3671,6 +4179,10 @@ fn main(): i64 {
     test_model_hybrid_ssm();
     test_model_hybrid_mla();
     test_head_tail();
+    test_model_rms();
+    test_model_qkn();
+    test_model_gate();
+    test_model_swiglu();
     test_group("rupantara re-fold parity");
     test_rupantara_parity();
     test_gelu_cache_model();
@@ -3690,6 +4202,14 @@ fn main(): i64 {
     test_ckpt_gqa_roundtrip();
     test_ckpt_mla_roundtrip();
     test_ckpt_rope();
+    test_ckpt_rms();
+    test_ckpt_qkn();
+    test_alloc_accounting_qkn();
+    test_ckpt_gate();
+    test_alloc_accounting_gate();
+    test_ckpt_swiglu();
+    test_alloc_accounting_swiglu();
+    test_modern_scope();
     test_ckpt_dec();
     test_ckpt_v1_compat();
     test_ckpt_v2_compat();
@@ -3720,6 +4240,10 @@ fn main(): i64 {
     test_kv_ssm();
     test_kv_hybrid();
     test_kv_rope();
+    test_kv_rms();
+    test_kv_qkn();
+    test_kv_gate();
+    test_kv_swiglu();
     test_kv_dec();
     test_group("robustness");
     test_soak();

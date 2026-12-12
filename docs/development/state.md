@@ -5,6 +5,22 @@
 
 ## Version
 
+**1.18.0** — *the modern block (#2a): RMSNorm, QK-norm, gated attention, SwiGLU* (2026-12-12).
+- **What changed:** `--norm rms`, `--qk-norm`, `--attn-gate` and `--mlp swiglu`, each opt-in, on
+  dense MHA/GQA blocks on the CPU (MLA/lin/ssm, hybrids, MoE, ternary and `--gpu` are refused), in
+  any combination.
+  - New parameters ride an appended per-block tail, so no existing offset moves.
+  - Checkpoint **v9** carries a block-flags bitmask at [24], and is written only when a flag is set.
+  - Muon also covers the gate's W_g and SwiGLU's W3.
+  - Opened ahead of #1's remainder by operator ruling: the block is on the llama-import critical
+    path (attn11 → rupantara → anukulana 1.8.x).
+- **Results:** none yet. The flags are gradient-checked and decode-identical but unmeasured; the
+  held-out measurements are bite 2a.6.
+- **Same results without the flags:** a 22-run golden dump plus save → resume is byte-identical to
+  1.17.1's.
+- **Suite:** **1390** on x86_64 and **1383** on aarch64 (+208). Mutation: 15 of 15 injected bugs
+  caught across the four bites.
+
 **1.17.1** — *training dynamics #1: Lion, schedule-free AdamW, init* (2026-11-09).
 - **What changed:** `--optim lion`, `--optim sf-adam` (schedule-free AdamW), `--init-std F` and
   `--no-resid-scale`. Also a release-record fix: no 1.15.4 was tagged, and its akshara 1.3.1 bump is
@@ -1530,7 +1546,8 @@ flags too: `--lr`/`--min-lr`/`--warmup`/`--clip`/`--seed` (defaults unchanged, b
 
 ## Tests
 
-- `tests/attn11.tcyr` — **1182 checks** on x86_64, 1175 on aarch64 (1.17.1: +25 for Lion,
+- `tests/attn11.tcyr` — **1390 checks** on x86_64, 1383 on aarch64 (1.18.0: +208 for the modern
+  block — RMSNorm, QK-norm, the attention gate and SwiGLU; 1182 / 1175 at 1.17.1, +25 for Lion,
   schedule-free and init; 1157 / 1150 at 1.17.0, +18 for Muon;
   1139 / 1132 at 1.16.0, +22 for the curriculum; 1117 / 1110 at 1.15.3, +12 for the GELU tanh cache; 1105 / 1098 at 1.15.2; the
   x86-only hearing lane accounts for the difference): finite-difference gradient checks
@@ -1663,6 +1680,11 @@ All git deps are commit-pinned in `cyrius.lock`.
 _None yet._
 
 ## Next
+
+**As of 1.18.0:** the live work is roadmap **#2a, the modern block** — the untied LM head (2a.5),
+the held-out measurements of the four shipped flags (2a.6), and a rupantara issue listing the
+forward pieces to extract (2a.7). After that comes #1's remainder (schedule shape, batch size).
+The text below is the record as of the 1.5 era.
 
 See [`roadmap.md`](roadmap.md). **Shipped: v1.0.0 (clean cut) → v1.1.0
 (extraction) → v1.2.0–1.2.4 (M12: MLA core, latent KV-cache decode, coupled +
