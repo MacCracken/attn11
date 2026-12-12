@@ -1268,6 +1268,68 @@ fn test_model_swiglu(): i64 {
     return 0;
 }
 
+# 2a.5: the full model under --untied-head. The head and the token embedding are separate
+# parameters, each with its own gradient (the embedding's from the lookup alone), checked
+# against central differences — plain, with MTP's aux heads (which share the untied head),
+# and under diffusion (whose mask embedding sits after the head).
+fn _untied_tokens(): i64 {
+    store64(A_tokens + 0, 1); store64(A_tokens + 8, 3); store64(A_tokens + 16, 0);
+    store64(A_targets + 0, 3); store64(A_targets + 8, 0); store64(A_targets + 16, 4);
+    return 0;
+}
+fn test_model_untied(): i64 {
+    var V = 5; var C = 4; var T = 3; var NL = 2; var VC = V * C;
+    g_untied = 1;
+    model_init(V, C, T, 2, 2, NL, 1, f64_from(0), 1);
+    assert(P_head() != P_tokemb(), "the untied head is its own parameter");
+    _untied_tokens();
+    model_forward(); model_zero_grads(); model_backward();
+    var aH = t_alloc(VC); t_copy(aH, G_head(), VC);
+    var aE = t_alloc(VC); t_copy(aE, G_tokemb(), VC);
+    var aWq = t_alloc(C * C); t_copy(aWq, GL(0, _o_Wq()), C * C);
+    var aLf = t_alloc(C); t_copy(aLf, G_lnfg(), C);
+    var nH = t_alloc(VC); model_ng(P_head(), nH, VC);
+    var nE = t_alloc(VC); model_ng(P_tokemb(), nE, VC);
+    var nWq = t_alloc(C * C); model_ng(PL(0, _o_Wq()), nWq, C * C);
+    var nLf = t_alloc(C); model_ng(P_lnfg(), nLf, C);
+    check("untied model dhead", aH, nH, VC, 10000);
+    check("untied model dtokemb", aE, nE, VC, 10000);
+    check("untied model L0 dWq", aWq, nWq, C * C, 10000);
+    check("untied model dlnf_g", aLf, nLf, C, 10000);
+    # MTP: the aux head unembeds through the untied head too (setup as test_model_mtp)
+    g_mtp = 2;
+    model_init(V, C, T, 2, 2, NL, 1, f64_from(0), 2);
+    g_training = 1;
+    _untied_tokens();
+    store64(g_mtp_tgt + 0, 2); store64(g_mtp_tgt + 8, 4); store64(g_mtp_tgt + 16, 0);
+    store64(g_mtp_mask + 0, 1); store64(g_mtp_mask + 8, 1); store64(g_mtp_mask + 16, 0);
+    model_forward(); model_zero_grads(); model_backward();
+    var mH = t_alloc(VC); t_copy(mH, G_head(), VC);
+    var mW = t_alloc(C * C); t_copy(mW, G_mtp(0), C * C);
+    var mnH = t_alloc(VC); model_ng(P_head(), mnH, VC);
+    var mnW = t_alloc(C * C); model_ng(P_mtp(0), mnW, C * C);
+    check("untied + mtp model dhead", mH, mnH, VC, 10000);
+    check("untied + mtp model dW_mtp0", mW, mnW, C * C, 10000);
+    g_mtp = 1; g_training = 0;
+    # diffusion: the mask embedding follows the untied head (setup as test_model_diffusion)
+    model_init_full(V, C, T, 2, 2, NL, 1, f64_from(0), 3, 0, 0, 0, 0, 1, 1, 0, 1);
+    assert(_o_maskemb() == _o_head() + VC, "diffusion's mask embedding follows the untied head");
+    store64(A_tokens + 0, 1); store64(A_tokens + 8, 3); store64(A_tokens + 16, 0);
+    store64(A_targets + 0, 1); store64(A_targets + 8, 3); store64(A_targets + 16, 0);
+    store64(A_mask + 0, 1); store64(A_mask + 8, 0); store64(A_mask + 16, 1);
+    model_forward(); model_zero_grads(); model_backward();
+    var dH = t_alloc(VC); t_copy(dH, G_head(), VC);
+    var dM = t_alloc(C); t_copy(dM, G_maskemb(), C);
+    var dnH = t_alloc(VC); model_ng(P_head(), dnH, VC);
+    var dnM = t_alloc(C); model_ng(P_maskemb(), dnM, C);
+    check("untied + diffusion model dhead", dH, dnH, VC, 10000);
+    check("untied + diffusion model dmaskemb", dM, dnM, C, 10000);
+    g_objective = 0; g_bidir = 0;
+    g_untied = 0;
+    model_init(V, C, T, 2, 2, NL, 1, f64_from(0), 1);   # leave an AR model built
+    return 0;
+}
+
 # Full-model grad check with GQA (nkv < nh): exercises the Ckv-dependent
 # per-layer offset math (Wv/Wo/ln2/bias offsets all shift) and the grouped
 # dK/dV accumulation through the whole residual stack.
@@ -3189,6 +3251,54 @@ fn test_alloc_accounting_swiglu(): i64 {
     return 0;
 }
 
+# 2a.5 gate: under --untied-head the cached decode stays bit-identical to the uncached
+# forward — MHA, GQA, MQA, coupled RoPE, and all five flags together.
+fn test_kv_untied(): i64 {
+    g_untied = 1;
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MHA
+    _gen_bits(16, 6, 4, 2, 2, 0, 0, 0, 0, 1, 1, 1, 18);   # GQA
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 0, 0, 1, 1, 1, 24);   # MQA
+    _gen_bits(16, 8, 2, 2, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # coupled RoPE
+    g_mlp_kind = 1; g_attn_gate = 1; g_qk_norm = 1; g_norm_kind = 1;
+    _gen_bits(16, 8, 2, 1, 2, 0, 0, 1, 0, 1, 1, 1, 24);   # the full modern block, MQA, RoPE
+    g_mlp_kind = 0; g_attn_gate = 0; g_qk_norm = 0; g_norm_kind = 0;
+    g_untied = 0;
+    return 0;
+}
+
+# 2a.5: the untied head sits after lnf_b, adds V*C parameters, survives a v9 round trip and
+# stays inside what a checkpoint carries under --mtp; flags without the bit are refused.
+fn test_ckpt_untied(): i64 {
+    var V = build_corpus();
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 31);
+    var np0 = g_NP; var tok0 = load64(P_tokemb() + 7 * 8); var wq0 = load64(PL(1, _o_Wq()) + 5 * 8);
+    g_untied = 1;
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 31);
+    assert(g_NP == np0 + V * 16, "the untied head adds V * C parameters");
+    assert(t_any_nonzero(P_head(), V * 16) == 1, "the untied head is drawn");
+    assert(load64(P_head() + 7 * 8) != load64(P_tokemb() + 7 * 8), "from its own stream, not a copy");
+    assert(load64(P_tokemb() + 7 * 8) == tok0, "the embeddings equal the no-flag model's");
+    assert(load64(PL(1, _o_Wq()) + 5 * 8) == wq0, "base Wq equals the no-flag model's");
+    assert(_o_head() == _emb_end() + 2 * _blk() + 2 * 16, "the head follows lnf_b");
+    var sz = ckpt_size();
+    var ck = alloc(sz); ckpt_serialize(ck);
+    assert(load64(ck + 24 * 8) == MB_UNTIED(), "v9 records the untied-head bit");
+    var h0 = load64(P_head() + 13 * 8);
+    g_untied = 0;
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 99);
+    assert(ckpt_load_buf(ck, sz) == 0, "the untied-head checkpoint loads");
+    assert(g_untied == 1, "and restores the untied head");
+    assert(load64(P_head() + 13 * 8) == h0, "and its weights");
+    store64(ck + 24 * 8, MB_RMS());
+    assert(ckpt_load_buf(ck, sz) == (0 - 10), "flags without the bit mismatch the parameter count (-10)");
+    g_mtp = 3;
+    model_init(V, 16, 4, 4, 2, 2, 1, f64_from(0), 31);
+    assert(_ckpt_np() == _o_head() + V * 16, "under --mtp a checkpoint still carries the head");
+    g_mtp = 1;
+    g_untied = 0;
+    return 0;
+}
+
 # 2a.3: the gate weight follows the QK-norm gains in the tail, adds NL*C*C parameters, is
 # drawn from its own stream (every base weight equals the no-flag model's), and survives a
 # v9 round trip.
@@ -4183,6 +4293,7 @@ fn main(): i64 {
     test_model_qkn();
     test_model_gate();
     test_model_swiglu();
+    test_model_untied();
     test_group("rupantara re-fold parity");
     test_rupantara_parity();
     test_gelu_cache_model();
@@ -4209,6 +4320,7 @@ fn main(): i64 {
     test_alloc_accounting_gate();
     test_ckpt_swiglu();
     test_alloc_accounting_swiglu();
+    test_ckpt_untied();
     test_modern_scope();
     test_ckpt_dec();
     test_ckpt_v1_compat();
@@ -4244,6 +4356,7 @@ fn main(): i64 {
     test_kv_qkn();
     test_kv_gate();
     test_kv_swiglu();
+    test_kv_untied();
     test_kv_dec();
     test_group("robustness");
     test_soak();

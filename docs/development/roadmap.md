@@ -13,10 +13,11 @@
 
 ## Where we are
 
-> **Current (2026-12-12): v1.18.0 — the modern block (#2a).** `--norm rms`, `--qk-norm`, `--attn-gate`
-> and `--mlp swiglu` shipped, gradient-checked and decode-identical but not yet measured. Next in #2a:
-> the untied head (2a.5), the measurements (2a.6), the rupantara issue (2a.7). The operator moved #2a
-> ahead of #1's remainder (2026-12-12). The 1.17.1 status follows.
+> **Current (2026-12-12): v1.18.1 — the modern block (#2a), measured.** All five flags shipped
+> (1.18.0: `--norm rms`, `--qk-norm`, `--attn-gate`, `--mlp swiglu`; 1.18.1: `--untied-head`) and
+> measured (X050–X052): the gate −1.1 % and the untied head −2.7 % alone, all five −6.8 % under Adam
+> and −3.4 % under Muon. Next in #2a: the rupantara issue (2a.7). The operator moved #2a ahead of
+> #1's remainder (2026-12-12). The 1.17.1 status follows.
 >
 > **As of 2026-11-09, v1.17.1:** training dynamics (#1) is nearly done:
 > - **wins:** `--optim muon` −4.6 % held-out (X046), and `--init-std 0.08` −2.1 % with Adam (X049);
@@ -700,8 +701,8 @@ for the native-AMD f64 route.
 > picks any thread below; all are **matched-A/B at the f64 oracle**, X021 protocol
 > (`c4-24-trainA`/`heldB`, held-out bits/byte = the honest metric). Sequencing intent
 > (user, 2026-06-22): **#3 → #1**, which then inform the **#2 / #4** bets with data.
-> **Status (2026-12-12, 1.18.0):** #2a, the modern block, opened ahead of #1's remainder and shipped four
-> of its five pieces (see #2a below). **Status (2026-11-09, 1.17.0):** #3 is done (MTP X043 and curriculum X044, both null-or-negative
+> **Status (2026-12-12, 1.18.1):** #2a, the modern block, opened ahead of #1's remainder; all five flags
+> shipped and are measured (X050–X052; see #2a below). **Status (2026-11-09, 1.17.0):** #3 is done (MTP X043 and curriculum X044, both null-or-negative
 > at 52 K and kept behind their flags). **#1 is nearly done:** Muon wins (X046, −4.6 %), init 0.08
 > wins with Adam (X049, −2.1 %), and Lion (X047) and schedule-free (X048) lose. The schedule shape and
 > batch size remain.
@@ -806,8 +807,8 @@ bit-identical to the batch forward, the suite green, the golden dump identical, 
 | 2a.2 ✅ | QK-norm (shipped in 1.18.0) | `--qk-norm` |
 | 2a.3 ✅ | Gated attention (shipped in 1.18.0) | `--attn-gate` |
 | 2a.4 ✅ | SwiGLU MLP (shipped in 1.18.0) | `--mlp swiglu` |
-| 2a.5 | Untied LM head | `--untied-head` |
-| 2a.6 | Measurements at the X021 protocol (held-out bits/byte, 3 seeds), each flag and all together, under Adam and Muon; the X-series entries | — |
+| 2a.5 ✅ | Untied LM head (shipped in 1.18.1) | `--untied-head` |
+| 2a.6 ✅ | Measurements at the X021 protocol (held-out bits/byte, 3 seeds), each flag and all together, under Adam and Muon; the X-series entries (X050–X052, shipped in 1.18.1) | — |
 | 2a.7 | Docs, CHANGELOG, state; a rupantara issue listing the forward leaves to extract | — |
 
 ### #4 — VAR / next-scale image generation (the big lift)

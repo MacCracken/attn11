@@ -36,6 +36,7 @@ var g_norm_kind = 0;   # 2a.1 --norm: 0 = LayerNorm (the default), 1 = RMSNorm (
 var g_qk_norm = 0;     # 2a.2 --qk-norm: 1 = RMSNorm on each head's query and key (gains in the block tail)
 var g_attn_gate = 0;   # 2a.3 --attn-gate: 1 = head outputs times sigma(x Wg) before Wo (Wg in the block tail)
 var g_mlp_kind = 0;    # 2a.4 --mlp: 0 = GELU (the default), 1 = SwiGLU (F = 8C/3; W3, b3 in the block tail)
+var g_untied = 0;      # 2a.5 --untied-head: 1 = a separate V x C LM head after the final norm (0 = tied)
 
 # The block and final norms: LayerNorm, or RMSNorm under --norm rms. Same signature and
 # caches as ln_fwd / ln_bwd: RMSNorm writes rstd only (mean is LayerNorm's) and ignores
@@ -50,13 +51,14 @@ fn norm_bwd(x, gamma, dy, mean, rstd, dx, dgamma, dbeta, M, C): i64 {
 }
 
 # 2a: the modern-block flags as one bitmask, the checkpoint v9 field [24]. Bit 0 RMSNorm,
-# bit 1 QK-norm, bit 2 the attention gate, bit 3 SwiGLU.
+# bit 1 QK-norm, bit 2 the attention gate, bit 3 SwiGLU, bit 4 the untied head.
 fn MB_RMS(): i64 { return 1; }
 fn MB_QKN(): i64 { return 2; }
 fn MB_GATE(): i64 { return 4; }
 fn MB_SWIGLU(): i64 { return 8; }
+fn MB_UNTIED(): i64 { return 16; }
 # Every bit a v9 checkpoint may carry.
-fn MB_KNOWN(): i64 { return 15; }
+fn MB_KNOWN(): i64 { return 31; }
 # The MLP hidden width for flags `bf`: 4C for GELU; floor(8C/3) for SwiGLU (LLaMA's rule),
 # which keeps the MLP's parameter count at GELU's (its third matrix W3 rides the tail).
 fn _mlp_F(C, bf): i64 {
@@ -70,6 +72,7 @@ fn model_block_flags(): i64 {
     if (g_qk_norm == 1) { f = f | MB_QKN(); }
     if (g_attn_gate == 1) { f = f | MB_GATE(); }
     if (g_mlp_kind == 1) { f = f | MB_SWIGLU(); }
+    if (g_untied == 1) { f = f | MB_UNTIED(); }
     return f;
 }
 # Elements of a block's modern tail for flags `bf` (pure, so the checkpoint loader sizes a
@@ -333,7 +336,23 @@ fn G_lnfb(): i64 { return G_lnfg() + g_C * 8; }
 # model's layout / draw order / checkpoint stay byte-identical). It is fed as the
 # input embedding at masked positions; the weight-tied LM head is untouched
 # (still V logits). Its offset is the OLD (AR) g_NP — i.e. just past lnf_b.
-fn _o_maskemb(): i64 { return _emb_end() + g_NL * _blk() + 2 * g_C; }
+fn _o_maskemb(): i64 {
+    if (g_untied == 1) { return _o_head() + g_V * g_C; }   # 2a.5: after the untied head
+    return _o_head();
+}
+# 2a.5: the untied LM head (V x C), right after lnf_b — ahead of the mask embedding and the
+# MTP heads, so a checkpoint carries it (_ckpt_np stops at the first MTP head).
+fn _o_head(): i64 { return _emb_end() + g_NL * _blk() + 2 * g_C; }
+# The output projection the LM head (and the MTP aux heads) use: the token embedding when
+# tied (the default), else the untied head.
+fn P_head(): i64 {
+    if (g_untied == 1) { return g_params + _o_head() * 8; }
+    return P_tokemb();
+}
+fn G_head(): i64 {
+    if (g_untied == 1) { return g_grads + _o_head() * 8; }
+    return G_tokemb();
+}
 # [MASK]-embedding param pointer (C f64; only meaningful when g_objective == 1)
 fn P_maskemb(): i64 { return g_params + _o_maskemb() * 8; }
 # [MASK]-embedding grad pointer (C f64; only meaningful when g_objective == 1)
@@ -798,6 +817,7 @@ fn model_init_full(V, C, T, nh, nkv, NL, attn_bias, dropout, seed,
     if (num_experts > 1) { g_aux_alpha = f64_div(f64_from(1), f64_from(100)); }   # Switch α = 0.01
     var F = g_F;
     g_NP = _emb_end() + NL * _blk() + 2 * C;
+    if (g_untied == 1) { g_NP = g_NP + V * C; }   # 2a.5: the untied head, after lnf_b
     # M15: the learned [MASK] embedding (C) is appended after lnf_b, present ONLY
     # under diffusion — so an AR model's g_NP, draw order, Adam state, and v5/v6
     # checkpoints are byte-identical. It rides g_params, so Adam / grad-clip /
@@ -933,6 +953,13 @@ fn model_init_full(V, C, T, nh, nkv, NL, attn_bias, dropout, seed,
         var gL = 0;
         while (gL < NL) { t_randn(PL(gL, _o_gate()), C * C, std); gL = gL + 1; }
         _rng_state = _rng_gsave;
+    }
+    # 2a.5: the untied head from its own derived stream, at the token embedding's std.
+    if (g_untied == 1) {
+        var _rng_hsave = _rng_state;
+        rng_seed(seed ^ 1618033);
+        t_randn(P_head(), V * C, std);
+        _rng_state = _rng_hsave;
     }
     # 2a.4: SwiGLU's W3 from its own derived stream too (b3 stays 0, like every bias).
     if (g_mlp_kind == 1) {
@@ -1194,7 +1221,7 @@ fn moe_entropy(): i64 {
 # training path and the cached generation path share the same arithmetic.
 fn head_fwd_row(f_row, logits_row): i64 {
     var C = g_C; var V = g_V;
-    var emb = P_tokemb();
+    var emb = P_head();       # 2a.5: the untied head under --untied-head
     var c4 = C - (C % 4);
     var acc[32];                     # 4-lane dot accumulator (M9: SIMD head)
     var v = 0;
@@ -1224,7 +1251,7 @@ fn head_fwd_n(n): i64 {
     # M18 1.8.3: --gpu-tc runs the LM head on the GPU (logits = f · tokembᵀ) at a TOLERANCE
     # (sequential vs the CPU head's 4-lane-tree dot) — rides g_gpu_tc, never plain g_gpu.
     #ifndef CYRIUS_TARGET_AGNOS
-    if (g_gpu_tc == 1) { if (gpu_head_fwd(A_f, P_tokemb(), A_logits, n, g_V, g_C) == 0) { return 0; } }
+    if (g_gpu_tc == 1) { if (gpu_head_fwd(A_f, P_head(), A_logits, n, g_V, g_C) == 0) { return 0; } }
     #endif
     var t = 0;
     while (t < n) {
@@ -1321,7 +1348,7 @@ fn head_bwd_into(dlog, f_in, df_out, emb, gemb): i64 {
 # main LM-head backward: D_logits -> D_f (written) and G_tokemb (+=); --gpu tries the bit-exact GPU path first
 fn head_bwd(): i64 {
     var T = g_T; var C = g_C; var V = g_V;
-    var emb = P_tokemb(); var gemb = G_tokemb();
+    var emb = P_head(); var gemb = G_head();
     #ifndef CYRIUS_TARGET_AGNOS
     # GPU LM-head backward (BIT-EXACT: pure-scalar CPU ref → sequential GPU AXPY matches) → keeps
     # the --gpu checkpoint byte-identical. Plain g_gpu gate; CPU fallback (byte vocab V%16≠0, etc.).
@@ -1346,7 +1373,7 @@ fn mtp_aux_backward(): i64 {
         softmax_xent_masked_bwd(g_mtp_probs + a * T * V * 8, g_mtp_tgt + a * T * 8,
           g_mtp_mask + a * T * 8, g_mtp_dlogits, T, V);
         t_scale(g_mtp_dlogits, T * V, sc);
-        head_bwd_into(g_mtp_dlogits, ha, g_mtp_dh, P_tokemb(), G_tokemb());
+        head_bwd_into(g_mtp_dlogits, ha, g_mtp_dh, P_head(), G_head());
         qlinear_bwd(A_f, P_mtp(a), g_mtp_dh, g_mtp_dfa, G_mtp(a), 0, T, C, C);
         t_add_into(D_f, g_mtp_dfa, T * C);
         a = a + 1;

@@ -4,6 +4,58 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-12
+
+The modern block's fifth piece, the untied LM head, and the first measurements of all five flags
+(X050–X052, bite 2a.6). With no new flag every output is still byte-identical to 1.17.1 (the same
+22-run golden dump plus save → resume).
+
+**Results** (X021 protocol, held-out bits/byte, 3 seeds, under Adam and under Muon):
+- **The gate (−1.1 % / −1.2 %) and the untied head (−2.7 % / −2.6 %) win alone,** on 3 of 3 seeds
+  under both optimizers. RMSNorm ties; QK-norm is +0.3 %; SwiGLU alone loses under Muon (+1.05 %).
+- **All five give −6.8 % under Adam and −3.4 % under Muon.** Adam with all five beats Muon at its
+  defaults. Under Muon, the gate and the untied head alone do as well (−3.6 %).
+- **The untied head's parameters beat the same parameters spent on width** (X051), at no extra
+  compute.
+- **Under Adam the flags interact** (X052). About 70 % of it is Adam's undersized default init
+  (X049), and the rest is SwiGLU combined with the untied head.
+- **Step cost:** all five +0.2 % under Adam (SwiGLU is 7 % faster and pays for the gate's +5 %).
+- Recommended at this size: all five, under either optimizer (under Muon they tie the gate and
+  the untied head at a lower step cost). The defaults do not change.
+
+### Added
+
+- **`--untied-head`: a separate output projection** instead of the token embedding — bite 2a.5.
+  attn11 has tied the head to the embedding since 1.0 (Press & Wolf 2017); LLaMA and most
+  2025–26 models untie it.
+  - **Layout.** The head (V × C) sits right after the final norm's bias, ahead of the
+    diffusion mask embedding and the MTP heads. A checkpoint therefore carries it, MTP
+    included, since a checkpoint stops at the first MTP head. No existing offset moves.
+  - **Init.** Drawn at the embedding's std from its own RNG stream, so every base weight
+    equals the no-flag model's.
+  - **Where it is used.** The LM head forward and backward (including the `--gpu-tc` head
+    hook) and MTP's aux heads, which unembed through the untied head. The token embedding's
+    gradient then comes from the lookup alone.
+  - **v9 bit 4**, and the loader's expected parameter count adds V × C. It is refused under
+    the same scope as the other four flags.
+  - **Muon leaves the head on Adam**, like the embeddings, as in the reference.
+  - **Tests** (+47: **1437** on x86_64, **1430** on aarch64):
+    - full-model grad checks of the head, the embedding, a block weight and the final norm
+      (≤ 1e-5), plus the head under MTP and under diffusion;
+    - cached decode bit-identical in five configurations, including all five flags together;
+    - the layout, the draw, a v9 round trip, and a checkpoint under `--mtp` still carrying
+      the head.
+
+    Mutation: 7 of 8 caught — the forward ignoring the head, its gradient routed to the
+    embedding, MTP's backward on the embedding, the mask embedding not shifted, the head not
+    drawn, the loader dropping the bit, the flags omitting it. The survivor drops the head's
+    own seed. Every other main-stream draw comes before the head, so it then takes values no
+    other weight uses: an equivalent mutant.
+- **Experiments X050–X052** (`docs/development/experiments.md`): each flag alone and all five
+  under Adam and Muon; the untied head against a parameter-matched wider model; and the Adam
+  interaction, located by leave-one-out, an init-scale test and SwiGLU's partner. 69 runs of
+  4000 steps, plus a step-cost pass on a quiet machine.
+
 ## [1.18.0] - 2026-12-12
 
 The modern block (#2a, opened 2026-12-12 ahead of #1's remainder by operator ruling): the pieces

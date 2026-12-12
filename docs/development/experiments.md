@@ -2114,3 +2114,200 @@ With Muon (`--optim muon --lr 1e-2`, seed 1337): 2.70234 at 0.02, 2.70389 at 0.0
     for S in 1337 1338 1339; do ./build/attn11 $P --seed $S --init-std 0.08; done
     ./build/attn11 $P --optim lion --lr 3e-4 --min-lr 3e-5
     for S in 1337 1338 1339; do ./build/attn11 $P --seed $S --optim sf-adam --lr 6e-3; done
+
+## X050 — the modern block at 52 K params: the gate and the untied head win alone, RMSNorm ties, QK-norm and SwiGLU do not (modern block #2a, v1.18.1, 2026-12-12)
+
+**Result.** Each of the five modern-block flags alone, and all five together, at the X021 protocol on
+3 seeds, under Adam (the defaults) and under Muon (`--optim muon --lr 1e-2`, X046).
+- **Two flags win alone, on 3 of 3 seeds under both optimizers:** the attention gate (−1.1 % /
+  −1.2 % held-out) and the untied head (−2.7 % / −2.6 %).
+- **RMSNorm ties** (within seed noise).
+- **QK-norm is slightly worse** (+0.3 % under both).
+- **SwiGLU alone loses under Muon** (+1.05 %, 0 of 3) and is mixed under Adam.
+- **All five together give −6.8 % under Adam and −3.4 % under Muon.** Under Muon that is no better
+  than the gate and the untied head alone; under Adam the five interact (X052).
+
+Adam with all five (2.63986) beats Muon at its defaults (2.70295) and comes within 1.1 % of Muon
+with all five (2.61173).
+
+**Protocol (X021):** `--corpus c4-24-trainA --bpe 256 --steps 4000 --eval --eval-corpus c4-24-heldB`,
+seeds 1337–1339, d_model 32, 3 blocks, 4 heads, vocabulary 440. The baselines are X045's (Adam) and
+X046's (Muon); a seed-1337 run of each on this binary reproduces them exactly (2.83681 and 2.70234).
+The baselines' seed spreads are 0.38 % (Adam) and 0.90 % (Muon). "Paired Δ" compares each seed with
+the baseline at the same seed.
+
+| arm | params | Adam held-out (mean) | Δ | paired Δ range | better | Muon held-out (mean) | Δ | paired Δ range | better |
+|---|---:|---:|---:|---|---:|---:|---:|---|---:|
+| no flag | 52,768 | 2.83290 | — | — | — | 2.70295 | — | — | — |
+| `--norm rms` | 52,768 | 2.83153 | −0.05 % | −0.24 … +0.23 | 2/3 | 2.69684 | −0.23 % | −0.37 … +0.04 | 2/3 |
+| `--qk-norm` | 52,816 | 2.84189 | +0.32 % | −0.08 … +0.82 | 1/3 | 2.71197 | +0.33 % | −0.03 … +0.63 | 1/3 |
+| `--attn-gate` | 55,840 | 2.80214 | **−1.09 %** | −1.23 … −0.93 | 3/3 | 2.67112 | **−1.18 %** | −1.51 … −0.81 | 3/3 |
+| `--mlp swiglu` | 52,798 | 2.85006 | +0.61 % | −1.69 … +3.82 | 2/3 | 2.73134 | +1.05 % | +0.86 … +1.28 | 0/3 |
+| `--untied-head` | 66,848 | 2.75535 | **−2.74 %** | −3.06 … −2.51 | 3/3 | 2.63244 | **−2.61 %** | −3.20 … −2.25 | 3/3 |
+| gate + untied | 69,920 | 2.71572 | **−4.14 %** | −4.48 … −3.82 | 3/3 | 2.60681 | **−3.56 %** | −3.92 … −3.25 | 3/3 |
+| all five | 69,998 | 2.63986 | **−6.81 %** | −7.25 … −6.56 | 3/3 | 2.61173 | **−3.37 %** | −3.51 … −3.22 | 3/3 |
+
+Own-corpus bits/byte moves with held-out in every arm (for example, all five: 2.59901 against
+2.79948 under Adam). The held-out-minus-own gap widens slightly with the added parameters, from 0.033
+to 0.041 bits/byte under Adam.
+
+**Step cost** (a quiet machine; the wall time of a 600-step run minus a 100-step run, over 500; 3
+interleaved repetitions, median):
+
+| arm | ms/step | vs no flag |
+|---|---:|---:|
+| no flag | 51.65 | — |
+| `--norm rms` | 50.81 | −1.6 % |
+| `--qk-norm` | 52.61 | +1.9 % |
+| `--attn-gate` | 54.34 | +5.2 % |
+| `--mlp swiglu` | 47.83 | **−7.4 %** |
+| `--untied-head` | 51.31 | −0.7 % |
+| gate + untied | 54.61 | +5.7 % |
+| all five | 51.78 | +0.2 % |
+| `--d-model 36` (X051) | 59.28 | +14.8 % |
+| Muon, no flag | 63.56 | — |
+| Muon, gate + untied | 67.91 | +6.8 % |
+| Muon, all five | 64.53 | +1.5 % |
+
+The repetitions spread by about ±2 %, so RMSNorm, QK-norm and the untied head are within noise.
+SwiGLU is 7 % faster: at F = 8C/3 its three products cost the same FLOPs as GELU's two, and each
+position evaluates 85 sigmoids instead of 128 GELUs. All five cost nothing net, because SwiGLU's
+saving pays for the gate.
+
+**QK-norm at a higher LR** (seed 1337; its published case is LR headroom): against the no-flag run
+at the same LR (X045, X046), Adam at 6e-3 is −0.73 % (2.85087 against 2.87181), Adam at 1e-2 is
++0.23 %, and Muon at 2e-2 is +0.31 %. None beats its optimizer's default LR.
+
+**Reading it.**
+1. **The gate is a small, consistent win.** Its paired range never crosses zero under either
+   optimizer. It adds 3,072 parameters (+5.8 %) and one C × C matmul per block. This is the
+   direction of the NeurIPS 2025 paper (arXiv 2505.06708), here at a size far below its tests.
+2. **The untied head is the largest single win, and also adds the most parameters (+26.7 %).**
+   X051 controls for that: the same parameters spent on width do worse.
+3. **RMSNorm is a quality tie,** as expected: its published case is speed and simplicity, not
+   loss. At C = 32 it saves little (the step-cost table).
+4. **QK-norm has nothing to fix here.** It keeps attention logits from growing during long, large
+   runs. At 52 K parameters over 4000 steps it costs a little, and at a higher LR it buys a sliver
+   of headroom but never beats the default LR.
+5. **SwiGLU alone does not pay at this size.** At matched parameters its hidden width is 85
+   against GELU's 128. Under Adam, seed 1338 sits on a loss plateau (around 4.6–4.8) until about
+   step 1,250, without spikes, and ends +3.8 %. It is 7 % faster per step, though, and in
+   combination it is a different story (X052).
+6. **Under Muon, only the gate and the untied head matter for quality:** all five (−3.37 %) tie
+   those two (−3.56 %; the difference is inside Muon's 0.90 % seed spread). All five cost less per
+   step, though (+1.5 % against +6.8 %), because SwiGLU's saving pays for the gate.
+
+**Decision.** The flags stay opt-in: the no-flag run is byte-identical by contract. At this size,
+all five are recommended under either optimizer: under Adam they are clearly best, and under Muon
+they tie the gate and the untied head at a lower step cost. None of
+this changes the rupantara plan: llama import needs RMSNorm, SwiGLU and the untied head (and Qwen3
+or OLMo 2 need QK-norm) whatever wins at 52 K parameters, because import needs the forward, not
+the win.
+
+## X051 — the untied head's parameters beat the same parameters spent on width (modern block #2a, v1.18.1, 2026-12-12)
+
+**Result.** The untied head adds 14,080 parameters. A tied model widened to d_model 36 adds 11,780
+(64,548 in all). **The untied head is better under both optimizers, at no extra compute;** the wider
+model costs 14.8 % more per step and is worse than the untied head on every seed.
+
+**Protocol:** X050's, 3 seeds. `--d-model 36` keeps 4 heads (head dimension 9) and every default,
+including the 0.02 init.
+
+| arm | params | ms/step | Adam held-out | Δ | Muon held-out | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| tied, d_model 32 (no flag) | 52,768 | 51.65 | 2.83290 | — | 2.70295 | — |
+| tied, `--d-model 36` | 64,548 | 59.28 | 2.84822 | +0.54 % (1/3 better) | 2.65532 | −1.76 % (3/3) |
+| untied, d_model 32 | 66,848 | 51.31 | 2.75535 | **−2.74 %** (3/3) | 2.63244 | **−2.61 %** (3/3) |
+
+**Reading it.**
+1. **Untying is the better use of the parameters.** Width pays under Muon (−1.8 %) but less than
+   untying (−2.6 %); under Adam, at the 0.02 init, width does not pay at all (a paired range of
+   −1.34 … +1.73 %).
+2. **The untied head adds no compute.** The head is the same V × C product either way; only where
+   its gradient lands changes (51.31 against 51.65 ms/step, within noise). Widening grows every
+   block's matmuls by about (36/32)², and the step by 14.8 %.
+3. **This runs against Press & Wolf (2017),** who found tying improves word-level LSTM language
+   models. There the vocabulary is tens of thousands of words and tying removes most of the
+   parameters. Here V = 440 and C = 32, so a tied matrix forces 440 rows to serve both as inputs
+   and as classifiers in a 32-dimensional space.
+4. **Scope:** one width point, parameters matched to within 3.4 %, one size. Whether untying still
+   wins at a size where the embedding is a small share of the parameters is open.
+
+## X052 — under Adam the five flags interact: most of it is the small init, the rest is SwiGLU with the untied head (modern block #2a, v1.18.1, 2026-12-12)
+
+**Result.** Under Adam, all five flags (−6.81 %) beat the sum of their singles (about −3.0 %) and
+beat the gate and the untied head together (−4.14 %) by 2.79 points. Under Muon there is no such
+interaction (X050). Two checks locate it:
+- **About 70 % of it is Adam's init scale.** At `--init-std 0.08` (X049's better init for Adam at
+  this width) the lead of all five over the gate and untied head shrinks from 2.79 to 0.82 points,
+  and all five get 0.95 % *worse* than at the default 0.02.
+- **The rest is SwiGLU combined with the untied head.** Leave-one-out from all five, removing the
+  untied head costs 4.29 points and removing SwiGLU 3.67. SwiGLU and the untied head together give
+  −6.19 %, against −3.37 % for the sum of their singles.
+
+**Protocol:** X050's, Adam at its defaults unless noted.
+
+Leave-one-out from all five (seed 1337; all five 2.63114, −7.25 % against the no-flag 2.83681):
+
+| removed | params | held-out | vs all five | vs no flag |
+|---|---:|---:|---:|---:|
+| `--untied-head` | 55,918 | 2.74412 | **+4.29 %** | −3.27 % |
+| `--mlp swiglu` | 69,968 | 2.72768 | **+3.67 %** | −3.85 % |
+| `--attn-gate` | 66,926 | 2.66093 | +1.13 % | −6.20 % |
+| `--norm rms` | 69,998 | 2.64238 | +0.43 % | −6.85 % |
+| `--qk-norm` | 69,950 | 2.62963 | −0.06 % | −7.30 % |
+
+At `--init-std 0.08` (3 seeds; X049's no-flag Adam at 0.08 averages 2.77424):
+
+| arm | 1337 | 1338 | 1339 | mean | vs the same arm at 0.02 | vs no flag at 0.08 |
+|---|---:|---:|---:|---:|---:|---:|
+| all five | 2.66354 | 2.66319 | 2.66845 | 2.66506 | +0.95 % | −3.94 % |
+| gate + untied | 2.68481 | 2.68309 | 2.69286 | 2.68692 | −1.06 % | −3.15 % |
+| `--mlp swiglu` | 2.77104 | 2.80253 | 2.80514 | 2.79290 | −2.01 % | +0.67 % |
+
+SwiGLU's partner (seed 1337):
+
+| arms | held-out | Δ vs no flag | sum of the singles' Δ |
+|---|---:|---:|---:|
+| SwiGLU + untied head | 2.66113 | **−6.19 %** | −3.37 % |
+| SwiGLU + gate | 2.74968 | −3.07 % | −1.24 % |
+
+**Reading it.**
+1. **The init accounts for most of it.** X049 found Adam's 0.02 init about 4× too small at this
+   width; Muon does not care (X049), and Muon shows no interaction. The full block makes the small
+   init harmless, so all five at 0.02 do better than at 0.08, while gate + untied still gain 1.06 %
+   from the larger init.
+2. **SwiGLU needs the untied head.** Alone, SwiGLU loses or ties at either init. With the untied
+   head it adds about 3 points beyond the two singles. Two explanations are not yet separated:
+   - a real synergy (SwiGLU's multiplicative path helping most when the output projection is free
+     of the input embedding);
+   - the same init effect acting through SwiGLU, whose output is a product of two small
+     projections and so starts smaller than GELU's.
+
+   SwiGLU + untied head at `--init-std 0.08` over 3 seeds would separate them (parked).
+3. **QK-norm and RMSNorm carry nothing** in the combination: removing QK-norm changes nothing,
+   removing RMSNorm costs about seed noise.
+4. **The pair results are one seed each.** Their excess over the sum of the singles is 5–7× Adam's seed spread, but SwiGLU
+   alone has a wide spread (the plateau), so they are indicative.
+
+**#2a, where it stands:** the gate −1.1 % and the untied head −2.7 % alone; all five −6.8 % under
+Adam (−3.4 % under Muon, where gate + untied alone give −3.6 %); RMSNorm a tie; QK-norm +0.3 %;
+SwiGLU only with the untied head. Reproduce:
+
+    P="--corpus data/c4-24-trainA.txt --bpe 256 --steps 4000 --eval --eval-corpus data/c4-24-heldB.txt"
+    ALL="--norm rms --qk-norm --attn-gate --mlp swiglu --untied-head"
+    for S in 1337 1338 1339; do
+      for F in "--norm rms" "--qk-norm" "--attn-gate" "--mlp swiglu" "--untied-head" "$ALL" \
+               "--attn-gate --untied-head" "--d-model 36"; do
+        ./build/attn11 $P --seed $S $F                         # Adam
+        ./build/attn11 $P --seed $S --optim muon --lr 1e-2 $F  # Muon
+      done
+      ./build/attn11 $P --seed $S --init-std 0.08 $ALL
+      ./build/attn11 $P --seed $S --init-std 0.08 --attn-gate --untied-head
+      ./build/attn11 $P --seed $S --init-std 0.08 --mlp swiglu
+    done
+    for F in "--qk-norm --attn-gate --mlp swiglu --untied-head" "--norm rms --attn-gate --mlp swiglu --untied-head" \
+             "--norm rms --qk-norm --mlp swiglu --untied-head" "--norm rms --qk-norm --attn-gate --untied-head" \
+             "--norm rms --qk-norm --attn-gate --mlp swiglu"; do ./build/attn11 $P $F; done   # leave-one-out
+    ./build/attn11 $P --mlp swiglu --untied-head                 # SwiGLU's partner, seed 1337
+    ./build/attn11 $P --mlp swiglu --attn-gate

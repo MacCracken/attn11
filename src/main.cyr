@@ -132,7 +132,7 @@ fn CFG_ATTN_BIAS(): i64 { return 1; }                                 # Q/K/V/O 
 fn CFG_DROPOUT(): i64 { return f64_from(0); }                         # residual dropout (off; tiny corpus)
 
 # Kept in sync with the VERSION file (CI's docs job gates the match).
-fn CFG_VERSION(): i64 { return "1.18.0"; }
+fn CFG_VERSION(): i64 { return "1.18.1"; }
 
 # print the --help flag reference; returns 0 (every caller then exits)
 fn usage(): i64 {
@@ -186,6 +186,7 @@ fn usage(): i64 {
     puts("  --qk-norm       RMSNorm on each head's query and key, before RoPE (mha/gqa + dense, CPU)\n");
     puts("  --attn-gate     gated attention: head outputs times sigmoid(x Wg) before Wo (mha/gqa + dense, CPU)\n");
     puts("  --mlp M         MLP: gelu (default, 4C) or swiglu (8C/3 wide, matched params; mha/gqa + dense, CPU)\n");
+    puts("  --untied-head   a separate output projection instead of the tied embedding (mha/gqa + dense, CPU)\n");
     puts("  --decode-steps N   diffusion decode iterations (default = ctx)\n");
     puts("  --decode-schedule S  diffusion unmask schedule: cosine (default) or linear\n");
     puts("  --gpu           forward matmul + layernorm on the GPU (native-AMD f64, bit-exact; CPU fallback)\n");
@@ -338,6 +339,7 @@ fn main(): i64 {
     var cfg_gate = 0;                                # 2a.3: 1 = gated attention
     var cfg_mlp = 0;                                 # 2a.4: 0 = GELU, 1 = SwiGLU
     var cfg_mlp_set = 0;
+    var cfg_untied = 0;                              # 2a.5: 1 = untied LM head
     var i = 1;
     while (i < argc()) {
         var a = argv(i);
@@ -407,6 +409,7 @@ fn main(): i64 {
         elif (streq(a, "--ternary") == 1) { cfg_ternary = 1; }
         elif (streq(a, "--qk-norm") == 1) { cfg_qkn = 1; }
         elif (streq(a, "--attn-gate") == 1) { cfg_gate = 1; }
+        elif (streq(a, "--untied-head") == 1) { cfg_untied = 1; }
         elif (streq(a, "--mlp") == 1) {
             i = i + 1; var mk = _av(i, a); cfg_mlp_set = 1;
             if (streq(mk, "gelu") == 1) { cfg_mlp = 0; }
@@ -725,16 +728,17 @@ fn main(): i64 {
     # 2a: the modern-block flags need uniform dense MHA/GQA blocks on the CPU (Muon's scope);
     # under --load the checkpoint's flags win, and modern_scope_ok re-checks the built model.
     var cfg_modern = 0;
-    if ((cfg_norm != 0) || (cfg_qkn == 1) || (cfg_gate == 1) || (cfg_mlp != 0)) { cfg_modern = 1; }
+    if ((cfg_norm != 0) || (cfg_qkn == 1) || (cfg_gate == 1) || (cfg_mlp != 0) || (cfg_untied == 1)) { cfg_modern = 1; }
     if ((cfg_modern == 1) && (load_path == 0)) {
         if ((cfg_attn_kind != 0) || (cfg_attn_every > 0) || (cfg_num_experts != 1) || (cfg_ternary == 1)) {
-            puts("attn11: --norm rms / --qk-norm / --attn-gate / --mlp swiglu need dense mha/gqa blocks ");
+            puts("attn11: the modern-block flags need dense mha/gqa blocks ");
             puts("(no mla/lin/ssm, --attn-every, --experts, --ternary)\n");
             return 1;
         }
     }
-    if (((cfg_norm_set == 1) || (cfg_qkn == 1) || (cfg_gate == 1) || (cfg_mlp_set == 1)) && (load_path != 0)) {
-        puts("attn11: --norm / --qk-norm / --attn-gate / --mlp ignored; the checkpoint carries its block\n");
+    if (((cfg_norm_set == 1) || (cfg_qkn == 1) || (cfg_gate == 1) || (cfg_mlp_set == 1) || (cfg_untied == 1))
+      && (load_path != 0)) {
+        puts("attn11: the modern-block flags are ignored under --load; the checkpoint carries its block\n");
     }
 
     # ---- model: fresh or resumed ----
@@ -746,6 +750,7 @@ fn main(): i64 {
     g_qk_norm = cfg_qkn;      # 2a.2: likewise QK-norm
     g_attn_gate = cfg_gate;   # 2a.3: and the attention gate
     g_mlp_kind = cfg_mlp;     # 2a.4: and the MLP
+    g_untied = cfg_untied;    # 2a.5: and the untied head
     # X043: --mtp is a fresh-training config (aux heads are train-time, not
     # serialized), so it can't combine with --load; bound it like the other dims.
     if ((cfg_mtp < 1) || (cfg_mtp > 8)) { puts("attn11: --mtp must be in [1, 8]\n"); return 1; }
@@ -816,7 +821,7 @@ fn main(): i64 {
         return 1;
     }
     if ((model_block_flags() != 0) && (g_gpu == 1)) {
-        puts("attn11: the modern-block flags (--norm, --qk-norm, --attn-gate, --mlp) run on the CPU (not --gpu)\n");
+        puts("attn11: the modern-block flags run on the CPU (not --gpu)\n");
         return 1;
     }
     if ((cfg_optim != 0) && (g_gpu == 1)) {

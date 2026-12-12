@@ -12,8 +12,9 @@
 #        region) and carries an extra C in NP for the learned mask_emb (after lnf_b).
 #   --- v9 only (2a, the modern block): [22] objective, [23] ternary (always 0), and
 #   [24] the block-flags bitmask (bit 0 RMSNorm, bit 1 QK-norm, bit 2 the attention gate,
-#   bit 3 SwiGLU; QK-norm's 2*hd gains, the gate's C x C weight and SwiGLU's W3 + b3 ride NP
-#   in each block's modern tail, and SwiGLU sets the MLP width to 8C/3).
+#   bit 3 SwiGLU, bit 4 the untied head; QK-norm's 2*hd gains, the gate's C x C weight and
+#   SwiGLU's W3 + b3 ride NP in each block's modern tail, SwiGLU sets the MLP width to 8C/3,
+#   and the untied head's V x C rides NP after lnf_b).
 #   v9 is written only when a flag is set, and is uniform dense MHA/GQA, so it carries no
 #   per-layer region. ---
 #   --- v6 only (a per-layer mixer HYBRID, M14 rung c/d, ADR 0011/0012): ---
@@ -409,6 +410,7 @@ fn ckpt_load_buf(buf, len): i64 {
     }
     var expnp = ckpt_expected_np_kvwf(V, C, T, nh, NL, bias, nkv, kvw_blk, num_experts, _mlp_F(C, bflags));
     expnp = expnp + NL * _mtail_w(C, nh, bflags);   # 2a: each block's modern tail (0 before v9)
+    if ((bflags & MB_UNTIED()) != 0) { expnp = expnp + V * C; }   # 2a.5: the untied head
     if (objective == 1) { expnp = expnp + C; }   # M15: the learned mask_emb (C) appended after lnf_b
     if ((np < 1) || (np > CKPT_MAX_NP())) { return 0 - 13; }
     if (np != expnp) { return 0 - 10; }
@@ -533,6 +535,8 @@ fn ckpt_load_buf(buf, len): i64 {
     if ((bflags & MB_GATE()) != 0) { g_attn_gate = 1; }
     g_mlp_kind = 0;
     if ((bflags & MB_SWIGLU()) != 0) { g_mlp_kind = 1; }
+    g_untied = 0;
+    if ((bflags & MB_UNTIED()) != 0) { g_untied = 1; }
     if (pl > 0) {
         model_init_full(V, C, T, nh, nkv, NL, bias, drop, 1, attn_kind, d_c, pos_kind, d_rope,
           num_experts, topk, buf + CKPT_HDR() * 8, 0);

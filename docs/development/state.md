@@ -5,6 +5,19 @@
 
 ## Version
 
+**1.18.1** — *the untied head, and the modern block measured (X050–X052)* (2026-12-12).
+- **What changed:** `--untied-head`, a separate V × C output projection after the final norm
+  (v9 bit 4; MTP's aux heads use it too). It is under the same scope as the other four flags.
+- **Results** (X021 protocol, held-out, 3 seeds):
+  - The gate wins alone (−1.1 % Adam / −1.2 % Muon), and so does the untied head (−2.7 % / −2.6 %).
+  - RMSNorm ties, QK-norm is +0.3 %, and SwiGLU alone is +1.05 % under Muon.
+  - All five give −6.8 % under Adam and −3.4 % under Muon (X050).
+  - Untying beats the same parameters spent on width (X051).
+  - Under Adam the flags interact: mostly the small init, the rest SwiGLU with the untied head (X052).
+- **Same results without the flags:** the golden dump is byte-identical to 1.17.1's.
+- **Suite:** **1437** on x86_64 and **1430** on aarch64 (+47). Mutation: 7 of 8 caught, the eighth
+  equivalent.
+
 **1.18.0** — *the modern block (#2a): RMSNorm, QK-norm, gated attention, SwiGLU* (2026-12-12).
 - **What changed:** `--norm rms`, `--qk-norm`, `--attn-gate` and `--mlp swiglu`, each opt-in, on
   dense MHA/GQA blocks on the CPU (MLA/lin/ssm, hybrids, MoE, ternary and `--gpu` are refused), in
@@ -1546,8 +1559,9 @@ flags too: `--lr`/`--min-lr`/`--warmup`/`--clip`/`--seed` (defaults unchanged, b
 
 ## Tests
 
-- `tests/attn11.tcyr` — **1390 checks** on x86_64, 1383 on aarch64 (1.18.0: +208 for the modern
-  block — RMSNorm, QK-norm, the attention gate and SwiGLU; 1182 / 1175 at 1.17.1, +25 for Lion,
+- `tests/attn11.tcyr` — **1437 checks** on x86_64, 1430 on aarch64 (1.18.1: +47 for the untied head;
+  1390 / 1383 at 1.18.0, +208 for the modern block — RMSNorm, QK-norm, the attention gate and SwiGLU;
+  1182 / 1175 at 1.17.1, +25 for Lion,
   schedule-free and init; 1157 / 1150 at 1.17.0, +18 for Muon;
   1139 / 1132 at 1.16.0, +22 for the curriculum; 1117 / 1110 at 1.15.3, +12 for the GELU tanh cache; 1105 / 1098 at 1.15.2; the
   x86-only hearing lane accounts for the difference): finite-difference gradient checks
@@ -1681,9 +1695,9 @@ _None yet._
 
 ## Next
 
-**As of 1.18.0:** the live work is roadmap **#2a, the modern block** — the untied LM head (2a.5),
-the held-out measurements of the four shipped flags (2a.6), and a rupantara issue listing the
-forward pieces to extract (2a.7). After that comes #1's remainder (schedule shape, batch size).
+**As of 1.18.1:** the live work is roadmap **#2a, the modern block** — its five flags are shipped
+and measured (X050–X052); left is a rupantara issue listing the forward pieces to extract (2a.7).
+After that comes #1's remainder (schedule shape, batch size).
 The text below is the record as of the 1.5 era.
 
 See [`roadmap.md`](roadmap.md). **Shipped: v1.0.0 (clean cut) → v1.1.0
