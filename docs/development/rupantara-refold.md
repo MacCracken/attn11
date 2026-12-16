@@ -2,7 +2,8 @@
 
 **Status:** ✅ **DONE for the leaf ops (2026-07-02).** attn11 consumes rupantara's
 `ru_*` leaf forward ops; the full grad-check suite is green in one binary.
-Cross-repo with rupantara.
+Cross-repo with rupantara. ✅ **The modern block followed (2026-12-15, rupantara 0.7.1)** — see
+[the second re-fold](#the-second-re-fold--the-modern-block-2026-12-15-rupantara-071) at the end.
 
 ## Why
 
@@ -65,3 +66,34 @@ honest, bounded win, not "no divergence" across the whole forward.
 `make check` (fmt + lint + `cyrius test`) = **1049 passed, 0 failed** in one
 binary, CPU, with the three leaf ops delegated. No offline dump/compare hack. This
 is the proof that rupantara's leaf forward feeds attn11's backward faithfully.
+
+## The second re-fold — the modern block (2026-12-15, rupantara 0.7.1)
+
+attn11 1.18.x built the modern block. rupantara 0.6.2 ported its five forward pieces bit for bit,
+and 0.7.0 runs them from its model entries through an extended descriptor (ADR 0005). attn11
+then moved its pin to 0.7.1 and re-folded the same way as the first time: leaves only, with
+the backward kept local.
+
+| attn11 op (src) | delegates to | condition |
+|---|---|---|
+| `rms_fwd` (`ops.cyr`), so `norm_fwd` under `--norm rms` and QK-norm | `ru_rms_fwd` at `ru_rms_eps()` | always |
+| `swiglu_fwd` (`ops.cyr`) | `ru_swiglu_fwd` | always (the modern scope refuses `--ternary` / `--gpu`) |
+| the gate in `attn_fwd_m` / `attn_fwd_row_m` (`attn.cyr`) | `ru_attn_gate_fwd` | `Wg != 0` |
+| `rope_apply_fwd` (`attn.cyr`) | `ru_rope_fwd` at `ROPE_BASE()` | below the `_rope_gpu` branch |
+
+- **Kept local, deliberately:**
+  - **The backward:** `rms_bwd`, `swiglu_bwd`, the gate's backward and `rope_apply_bwd`.
+  - **The GPU RoPE table:** `rope_apply_bwd` and the table keep `_rope_unit_cossin` /
+    `_rope_pow`, the arithmetic `ru_rope_fwd` was ported from. The grad checks and the
+    `--gpu` bit-exact tests would catch a drift between the copies.
+  - **`sigmoid1`,** which SwiGLU's backward uses to recompute its forward's sigmoid.
+  - **The untied head,** for the reason in *NOT delegated* above.
+- **Removed:** `sigmoid_fwd`, whose only callers were the two gate branches.
+- **Gate: green.**
+  - A 72-artifact golden comparison against the 1.18.1 binary is byte-identical. It covers
+    every mixer, objective and optimizer, each modern flag alone and together, save → resume
+    and `--gen-only`. Four mutants are caught, each only in its own runs.
+  - The suite: 1453 on x86_64, 1446 on aarch64.
+  - `test_rupantara_parity` holds rupantara's `ru_model_fwd` on an extended descriptor to
+    attn11's `model_forward` in 8 modern configurations, bit for bit. Under RoPE the copy
+    skips `pos_emb`, the one place the layouts differ.

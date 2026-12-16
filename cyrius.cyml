@@ -113,9 +113,14 @@ modules = ["dist/rosnet.cyr", "dist/rosnet-gpu.cyr"]
 # training forward now uses so `gelu_bwd_t` reuses the forward's tanh. 0.6.0's lean
 # model-forward scratch and `ru_model_fwd_n` change no output: the parity test and the
 # delegated leaf ops are bit-identical.
+# `0.6.1` → `0.7.1`: 0.6.2 ports attn11 1.18.1's modern-block forward leaves (attn11's filed
+# issue, 2026-12-12): `ru_rms_fwd`, `ru_rope_fwd`, `ru_swiglu_fwd`, `ru_attn_gate_fwd` and
+# `ru_sigmoid_fwd`, each attn11's arithmetic verbatim. attn11 re-folds its CPU forward onto
+# them; the backward stays local. 0.7.0's extended config descriptor and 0.7.1's ADRs change
+# no existing output, and none of the 93 new names collides with attn11 or its deps.
 [deps.rupantara]
 git = "https://github.com/MacCracken/rupantara"
-tag = "0.6.1"
+tag = "0.7.1"
 modules = ["dist/rupantara.cyr"]
 
 # M18 (the v1.8.x GPU arc): mabda is the GPU *foundation* — device/context init,

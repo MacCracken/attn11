@@ -4144,11 +4144,74 @@ fn _ru_parity(V, C, T, nh, nkv, NL, bias, seed, name): i64 {
     return 0;
 }
 
+# The modern block against rupantara 0.7's model entries: the modern flags mb (the v9
+# bitmask: 1 RMSNorm, 2 QK-norm, 4 the gate, 8 SwiGLU, 16 the untied head) and pk (1 RoPE)
+# on attn11's model, the same choices in rupantara's extended descriptor (ru_cfg_init_ext,
+# default eps 1e-5 and base 10000, attn11's). Every weight is overwritten with a fixed
+# pattern in [-0.5, 0.5), so the norm gains, QK-norm gains and biases are not at their
+# init. rupantara appends the modern parameters as attn11 does; under RoPE it drops
+# pos_emb, which attn11 keeps allocated and unread, so the copy skips those T*C values.
+fn _ru_parity_m(V, C, T, nh, nkv, NL, bias, mb, pk, seed, name): i64 {
+    g_norm_kind = mb & 1; g_qk_norm = (mb >> 1) & 1; g_attn_gate = (mb >> 2) & 1;
+    g_mlp_kind = (mb >> 3) & 1; g_untied = (mb >> 4) & 1;
+    model_init_arch(V, C, T, nh, nkv, NL, bias, f64_from(0), seed, 0, 0, pk, 0);
+    var i = 0;
+    while (i < g_NP) {
+        var h = (i * 7919 + seed * 104729) % 1000;
+        store64(g_params + i * 8, f64_div(f64_from(h - 500), f64_from(1000)));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < T) {
+        store64(A_tokens + i * 8, (i * 3 + 1) % V);
+        store64(A_targets + i * 8, (i + 1) % V);
+        i = i + 1;
+    }
+    model_forward();
+    var TV = T * V;
+    var a_log = t_alloc(TV);
+    t_copy(a_log, A_logits, TV);
+    var cfg = t_alloc(ru_cfg_slots());
+    ru_cfg_init_ext(cfg, V, C, T, nh, nkv, NL, g_F, bias);
+    ru_cfg_set_norm(cfg, mb & 1, 0);
+    ru_cfg_set_pos(cfg, pk, 0, 0);
+    ru_cfg_set_mlp(cfg, (mb >> 3) & 1);
+    ru_cfg_set_head(cfg, (mb >> 4) & 1);
+    ru_cfg_set_qk_norm(cfg, (mb >> 1) & 1);
+    ru_cfg_set_attn_gate(cfg, (mb >> 2) & 1);
+    var np = ru_params_count(cfg);
+    var skip = 0;
+    if (pk == 1) { skip = T * C; }
+    assert(g_NP == np + skip, "rupantara's parameter count is attn11's, less pos_emb under RoPE");
+    var pr = t_alloc(np);
+    t_copy(pr, g_params, V * C);
+    t_copy(pr + V * C * 8, g_params + (V * C + skip) * 8, np - V * C);
+    var ru_log = t_alloc(TV);
+    ru_model_fwd(cfg, pr, A_tokens, ru_log, 0);
+    var diffs = 0;
+    i = 0;
+    while (i < TV) {
+        if (load64(a_log + i * 8) != load64(ru_log + i * 8)) { diffs = diffs + 1; }
+        i = i + 1;
+    }
+    assert(diffs == 0, name);
+    g_norm_kind = 0; g_qk_norm = 0; g_attn_gate = 0; g_mlp_kind = 0; g_untied = 0;
+    return 0;
+}
+
 fn test_rupantara_parity(): i64 {
     _ru_parity(11, 8, 4, 2, 2, 2, 0, 101, "ru_model_fwd==attn11 mha-dense-nobias");
     _ru_parity(11, 8, 4, 2, 2, 2, 1, 102, "ru_model_fwd==attn11 mha-dense-bias");
     _ru_parity(7, 12, 5, 4, 2, 3, 0, 103, "ru_model_fwd==attn11 gqa-3blocks");
     _ru_parity(9, 8, 4, 4, 1, 2, 0, 104, "ru_model_fwd==attn11 mqa-nkv1");
+    _ru_parity_m(9, 8, 5, 2, 2, 2, 0, 1, 0, 111, "ru_model_fwd==attn11 RMSNorm");
+    _ru_parity_m(9, 8, 6, 2, 2, 2, 1, 0, 1, 112, "ru_model_fwd==attn11 RoPE, biases");
+    _ru_parity_m(9, 8, 5, 2, 1, 2, 0, 2, 1, 113, "ru_model_fwd==attn11 QK-norm + RoPE, MQA");
+    _ru_parity_m(9, 8, 5, 2, 2, 2, 1, 4, 0, 114, "ru_model_fwd==attn11 the gate, biases");
+    _ru_parity_m(9, 8, 5, 2, 2, 2, 1, 8, 0, 115, "ru_model_fwd==attn11 SwiGLU, biases");
+    _ru_parity_m(9, 8, 5, 2, 2, 2, 0, 16, 0, 116, "ru_model_fwd==attn11 the untied head");
+    _ru_parity_m(11, 16, 7, 4, 2, 3, 0, 25, 1, 117, "ru_model_fwd==attn11 llama (RMSNorm, RoPE, SwiGLU, untied), GQA");
+    _ru_parity_m(11, 24, 6, 4, 2, 2, 1, 31, 1, 118, "ru_model_fwd==attn11 all five + RoPE, biases, hd 6");
     return 0;
 }
 

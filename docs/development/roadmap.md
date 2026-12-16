@@ -13,11 +13,14 @@
 
 ## Where we are
 
-> **Current (2026-12-12): v1.18.1 — the modern block (#2a), measured.** All five flags shipped
-> (1.18.0: `--norm rms`, `--qk-norm`, `--attn-gate`, `--mlp swiglu`; 1.18.1: `--untied-head`) and
-> measured (X050–X052): the gate −1.1 % and the untied head −2.7 % alone, all five −6.8 % under Adam
-> and −3.4 % under Muon. Next in #2a: the rupantara issue (2a.7). The operator moved #2a ahead of
-> #1's remainder (2026-12-12). The 1.17.1 status follows.
+> **Current (2026-12-15): v1.18.2 — the modern block (#2a), measured and re-folded onto rupantara.**
+> All five flags shipped (1.18.0: `--norm rms`, `--qk-norm`, `--attn-gate`, `--mlp swiglu`; 1.18.1:
+> `--untied-head`) and were measured (X050–X052): the gate −1.1 % and the untied head −2.7 % alone,
+> all five −6.8 % under Adam and −3.4 % under Muon. #2a is complete. The rupantara extraction issue
+> was filed in both repos (2a.7), and **since 1.18.2 (2a.8) the modern forward runs rupantara 0.7.1's
+> leaves**, byte-identical to 1.18.1. `test_rupantara_parity` holds rupantara's model entries to
+> attn11's `model_forward` in 8 modern configurations. Next: #1's remainder (schedule shape, batch
+> size). The operator moved #2a ahead of it (2026-12-12). The 1.17.1 status follows.
 >
 > **As of 2026-11-09, v1.17.1:** training dynamics (#1) is nearly done:
 > - **wins:** `--optim muon` −4.6 % held-out (X046), and `--init-std 0.08` −2.1 % with Adam (X049);
@@ -809,7 +812,8 @@ bit-identical to the batch forward, the suite green, the golden dump identical, 
 | 2a.4 ✅ | SwiGLU MLP (shipped in 1.18.0) | `--mlp swiglu` |
 | 2a.5 ✅ | Untied LM head (shipped in 1.18.1) | `--untied-head` |
 | 2a.6 ✅ | Measurements at the X021 protocol (held-out bits/byte, 3 seeds), each flag and all together, under Adam and Muon; the X-series entries (X050–X052, shipped in 1.18.1) | — |
-| 2a.7 | Docs, CHANGELOG, state; a rupantara issue listing the forward leaves to extract | — |
+| 2a.7 ✅ | Docs, CHANGELOG, state; a rupantara issue listing the forward leaves to extract (filed in both repos, 2026-12-12) | — |
+| 2a.8 ✅ | Re-fold the modern forward onto rupantara 0.7.1's leaves (`ru_rms_fwd`, `ru_swiglu_fwd`, `ru_attn_gate_fwd`, `ru_rope_fwd`; the backward stays local), and the modern configurations in `test_rupantara_parity` (shipped in 1.18.2) | — |
 
 ### #4 — VAR / next-scale image generation (the big lift)
 - Reuse the i64/f64 thesis on a new modality: predict the next *scale* (vs next token) —

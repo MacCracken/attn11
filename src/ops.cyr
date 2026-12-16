@@ -94,25 +94,11 @@ fn ln_bwd(x, gamma, dy, mean, rstd, dx, dgamma, dbeta, M, C): i64 {
 # Caches rstd(M) for the backward (LayerNorm's mean cache is not used).
 # Source: Zhang & Sennrich (2019), "Root Mean Square Layer Normalization",
 # arXiv:1910.07467. The math matches tentib's rmsnorm_fwd / rmsnorm_bwd.
+# The forward is rupantara's ru_rms_fwd (0.6.2, ported from this body bit for bit), at
+# ru_rms_eps(), the 1e-5 attn11 always used. QK-norm runs it over head rows (attn.cyr).
 # ===========================================================================
 fn rms_fwd(x, gamma, y, rstd, M, C): i64 {
-    var eps = f64_div(f64_from(1), f64_from(100000));
-    var m = 0;
-    while (m < M) {
-        var row = x + m * C * 8;
-        var ss = f64_from(0);
-        var i = 0;
-        while (i < C) { var v = load64(row + i * 8); ss = f64_add(ss, f64_mul(v, v)); i = i + 1; }
-        var rs = f64_div(f64_from(1), f64_sqrt(f64_add(f64_div(ss, f64_from(C)), eps)));
-        store64(rstd + m * 8, rs);
-        i = 0;
-        while (i < C) {
-            store64(y + (m * C + i) * 8, f64_mul(f64_mul(load64(row + i * 8), rs), load64(gamma + i * 8)));
-            i = i + 1;
-        }
-        m = m + 1;
-    }
-    return 0;
+    return ru_rms_fwd(x, gamma, y, rstd, M, C, ru_rms_eps());
 }
 
 # dy(M,C) -> dx(M,C), written fresh; accumulate dgamma(C).
@@ -147,8 +133,10 @@ fn rms_bwd(x, gamma, dy, rstd, dx, dgamma, M, C): i64 {
 }
 
 # ===========================================================================
-# Logistic sigmoid in place over n values (2a.3, the attention gate): 1 / (1 + e^-z) for
-# z >= 0, and e^z / (1 + e^z) below 0, so exp never overflows.
+# Logistic sigmoid of one value: 1 / (1 + e^-z) for z >= 0, and e^z / (1 + e^z) below 0,
+# so exp never overflows. SwiGLU's backward recomputes its forward's sigmoid with it. The
+# forwards (the attention gate and SwiGLU's silu) run rupantara's _ru_sigmoid1, the same
+# two branches (ported from this function in 0.6.2), so the two agree bit for bit.
 # ===========================================================================
 fn sigmoid1(z): i64 {
     if (f64_lt(z, f64_from(0)) == 1) {
@@ -156,11 +144,6 @@ fn sigmoid1(z): i64 {
         return f64_div(ez, f64_add(f64_from(1), ez));
     }
     return f64_div(f64_from(1), f64_add(f64_from(1), f64_exp(f64_sub(f64_from(0), z))));
-}
-fn sigmoid_fwd(x, n): i64 {
-    var i = 0;
-    while (i < n) { store64(x + i * 8, sigmoid1(load64(x + i * 8))); i = i + 1; }
-    return 0;
 }
 
 # ===========================================================================
@@ -961,18 +944,12 @@ fn ternary_matmul_dx(t, gamma, dy, dx, M, K, N): i64 {
 # arXiv:2002.05202; the LLaMA MLP (with biases kept, like attn11's other linears).
 # x: (M,C); W1, W3: (C,F); W2: (F,C). Caches for the backward: fc = x W1 + b1 and
 # up = x W3 + b3 (M,F each), and h = silu(fc) * up (M,F), W2's input.
+# The forward is rupantara's ru_swiglu_fwd (0.6.2, ported from this body bit for bit). It
+# runs rosnet's linear_fwd where this body ran qlinear_fwd; the two are the same call here,
+# because the modern-block scope refuses --ternary and --gpu on the built model (main.cyr).
 # ===========================================================================
 fn swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, out, M, C, F): i64 {
-    qlinear_fwd(x, W1, b1, fc, M, C, F);
-    qlinear_fwd(x, W3, b3, up, M, C, F);
-    var i = 0;
-    while (i < M * F) {
-        var z = load64(fc + i * 8);
-        store64(h + i * 8, f64_mul(f64_mul(z, sigmoid1(z)), load64(up + i * 8)));
-        i = i + 1;
-    }
-    qlinear_fwd(h, W2, b2, out, M, F, C);
-    return 0;
+    return ru_swiglu_fwd(x, W1, b1, W3, b3, W2, b2, fc, up, h, out, M, C, F);
 }
 
 # dout(M,C) -> dx(M,C), written fresh; accumulate dW1..db2. With s = sigmoid(fc):

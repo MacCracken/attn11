@@ -298,35 +298,13 @@ fn _rope_gpu(X, rows, pos0, width, num_heads, dir): i64 {
 # head occupies a contiguous hd = width/num_heads block, each (2k,2k+1) pair
 # rotates by (pos0+r)·θ_k. Used for Q (width=C, heads=nh) and K (width=Ckv,
 # heads=nkv) — both with the same hd, hence the same θ_k.
+# The CPU rotation is rupantara's ru_rope_fwd (0.6.2, ported from this function bit for
+# bit) at ROPE_BASE(). The backward and the GPU table keep the local _rope_unit_cossin /
+# _rope_pow, the same series and powering, so all three rotate by the same bits; the
+# grad checks and the --gpu bit-exact tests would catch a drift between them.
 fn rope_apply_fwd(X, rows, pos0, width, num_heads): i64 {
     if (_rope_gpu(X, rows, pos0, width, num_heads, 0) == 0) { return 0; }   # 1.9.1: GPU (bit-exact)
-    var hd = width / num_heads;
-    var hdp = hd / 2;
-    var base = ROPE_BASE();
-    var cs[32];                     # [c0, s0, c, s] scratch
-    var k = 0;
-    while (k < hdp) {
-        # θ_k = base^(-(2k)/hd); base rotation (cos θ_k, sin θ_k) once per k
-        var ex = f64_div(f64_from(0 - (2 * k)), f64_from(hd));
-        var th = f64_pow(base, ex);
-        _rope_unit_cossin(th, &cs, &cs + 8);
-        var r = 0;
-        while (r < rows) {
-            _rope_pow(load64(&cs), load64(&cs + 8), pos0 + r, &cs + 16, &cs + 24);
-            var c = load64(&cs + 16); var s = load64(&cs + 24);
-            var h = 0;
-            while (h < num_heads) {
-                var p = X + (r * width + h * hd + 2 * k) * 8;
-                var x0 = load64(p); var x1 = load64(p + 8);
-                store64(p,     f64_sub(f64_mul(x0, c), f64_mul(x1, s)));
-                store64(p + 8, f64_add(f64_mul(x0, s), f64_mul(x1, c)));
-                h = h + 1;
-            }
-            r = r + 1;
-        }
-        k = k + 1;
-    }
-    return 0;
+    return ru_rope_fwd(X, rows, pos0, width, num_heads, ROPE_BASE());
 }
 
 # Backward of rope_apply_fwd: the rotation is linear and orthogonal, so the
@@ -1079,7 +1057,10 @@ fn attn_mla_dec_fwd_row(Wq, bq, Wdkv, Wuk, buk, Wuv, buv, Wqr, Wkr, Wo, bo, x_ro
 #   x the block's normed input and no bias, before Wo (Qiu et al. 2025, "Gated Attention
 #   for Large Language Models", arXiv:2505.06708, its best variant). gs (T*C) keeps the
 #   gate values and cpre (T*C) the ungated head outputs, for the backward.
-# The plain attn_fwd / attn_bwd / attn_fwd_row stay the path without the flags.
+# The forward leaves are rupantara's (0.6.2, ported from these functions bit for bit):
+# ru_rms_fwd under rms_fwd, ru_rope_fwd under rope_apply_fwd, and ru_attn_gate_fwd for the
+# gate. The backward stays here. The plain attn_fwd / attn_bwd / attn_fwd_row stay the path
+# without the flags.
 fn attn_fwd_m(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x, out, ar, T, C, nh, nkv, pos_kind,
   gq, gk, qraw, kraw, qrs, krs, Wg, gs, cpre): i64 {
     var hd = C / nh;
@@ -1104,17 +1085,8 @@ fn attn_fwd_m(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x, out, ar, T, C, nh, nkv, pos_kin
         rope_apply_fwd(Kc, T, 0, Ckv, nkv);
     }
     attn_core_fwd(Qc, Kc, Vc, Pc, concat, T, C, nh, nkv);
-    if (Wg != 0) {
-        qlinear_fwd(x, Wg, 0, gs, T, C, C);
-        sigmoid_fwd(gs, T * C);
-        var i = 0;
-        while (i < T * C) {
-            var c0 = load64(concat + i * 8);
-            store64(cpre + i * 8, c0);
-            store64(concat + i * 8, f64_mul(c0, load64(gs + i * 8)));
-            i = i + 1;
-        }
-    }
+    # gs = sigma(x Wg); concat *= gs; cpre keeps the ungated values for the backward
+    if (Wg != 0) { ru_attn_gate_fwd(x, Wg, gs, concat, cpre, T, C); }
     qlinear_fwd(concat, Wo, bo, out, T, C, C);
     return 0;
 }
@@ -1201,15 +1173,7 @@ fn attn_fwd_row_m(Wq, bq, Wk, bk, Wv, bv, Wo, bo, x_row, out_row,
         rope_apply_fwd(krow, 1, pos, Ckv, nkv);
     }
     attn_core_fwd_row(q_row, Kc, Vc, prow, concat_row, pos, C, nh, nkv);
-    if (Wg != 0) {
-        qlinear_fwd(x_row, Wg, 0, grow, 1, C, C);
-        sigmoid_fwd(grow, C);
-        var i = 0;
-        while (i < C) {
-            store64(concat_row + i * 8, f64_mul(load64(concat_row + i * 8), load64(grow + i * 8)));
-            i = i + 1;
-        }
-    }
+    if (Wg != 0) { ru_attn_gate_fwd(x_row, Wg, grow, concat_row, 0, 1, C); }   # one row, no backward cache
     qlinear_fwd(concat_row, Wo, bo, out_row, 1, C, C);
     return 0;
 }

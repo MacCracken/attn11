@@ -4,6 +4,70 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.18.2] - 2026-12-15
+
+The modern block's forward re-folds onto rupantara (bite 2a.8), closing attn11's side of the
+2026-12-12 extraction issue. rupantara 0.6.2 ported the five forward pieces from attn11 1.18.1, and
+0.7.0 runs them from its model entries. attn11 now calls those leaves and keeps its backward. Every
+output is byte-identical to 1.18.1, with and without the modern flags.
+
+### Changed
+
+- **`[deps.rupantara]` 0.6.1 → 0.7.1.** None of rupantara's 93 new function names collides
+  with attn11 or its dependencies. `cyrius.lock` is re-pinned to the 0.7.1 tag's commit; only
+  that line moved.
+- **The modern block's CPU forward runs rupantara's leaves.**
+
+  | attn11 | now runs |
+  |---|---|
+  | `rms_fwd` (the three norm sites and QK-norm) | `ru_rms_fwd` at `ru_rms_eps()` |
+  | `swiglu_fwd` | `ru_swiglu_fwd` |
+  | the gate in `attn_fwd_m` / `attn_fwd_row_m` | `ru_attn_gate_fwd` |
+  | `rope_apply_fwd`, below its GPU branch | `ru_rope_fwd` at `ROPE_BASE()` |
+
+  - **What stays local:** every backward, the GPU RoPE table, and `sigmoid1`, which SwiGLU's
+    backward uses to recompute its forward's sigmoid. `rope_apply_bwd` and the GPU table keep
+    the local Maclaurin and powering helpers. Both copies are the same arithmetic, and the
+    grad checks and the `--gpu` bit-exact tests compare them.
+  - **`sigmoid_fwd` is removed.** The gate was its only caller.
+  - **Why `ru_swiglu_fwd` and the gate may use rosnet's `linear_fwd` directly:** those paths
+    called `qlinear_fwd`, which is that same call unless `--ternary` or `--gpu` is on, and
+    the modern scope refuses both on the built model.
+  - **The untied head is unchanged.** attn11's `head_fwd` reads globals, and the tied head was
+    not delegated at the first re-fold either (`docs/development/rupantara-refold.md`).
+
+### Tests
+
+- **`test_rupantara_parity` covers the modern block:** 8 configurations, +16 assertions
+  (**1453** on x86_64, **1446** on aarch64).
+  - **The check:** rupantara 0.7's `ru_model_fwd` on an extended descriptor against attn11's
+    own `model_forward`, bit for bit. Both run in attn11's real layout, with every weight set
+    to a fixed pattern so that no gain or bias sits at its init.
+  - **Under RoPE:** the copy skips `pos_emb`, which rupantara's layout drops. An assertion pins
+    that the two parameter counts differ by exactly `T·C`.
+  - **The configurations:** each piece alone, RoPE alone, llama (RMSNorm, RoPE, SwiGLU and the
+    untied head, over GQA), and all five with RoPE and biases at head dimension 6.
+  - **Mutation:** an RMSNorm eps of 1e-6 fails exactly the four cases with RMSNorm or QK-norm.
+- **A golden comparison against the 1.18.1 binary: all 72 artifacts are byte-identical.** It
+  covers 33 training runs (stdout and checkpoint each), 2 save → resume runs and 2 `--gen-only`
+  runs:
+  - without flags, every mixer, objective and optimizer, plus BPE and the curriculum;
+  - each modern flag alone, and the five combined over GQA, MQA, diffusion, Muon and MTP;
+  - resume and `--gen-only` from a plain and from a modern checkpoint.
+
+  Four mutants are each caught, and only in the runs that use their path:
+
+  | Mutant | Artifacts that change |
+  |---|---|
+  | RMSNorm eps | 21 |
+  | the RoPE base | 8 checkpoints |
+  | the gate skipped in decode | 9 sample outputs |
+  | SwiGLU's W1 and W3 swapped | 17 |
+
+  The pin bump alone, before the re-fold, was byte-identical too.
+- **The other gates:** aarch64 under qemu, fuzz, smoke, lint, fmt, the DCE build and the AGNOS
+  build.
+
 ## [1.18.1] - 2026-12-12
 
 The modern block's fifth piece, the untied LM head, and the first measurements of all five flags
@@ -55,6 +119,11 @@ The modern block's fifth piece, the untied LM head, and the first measurements o
   under Adam and Muon; the untied head against a parameter-matched wider model; and the Adam
   interaction, located by leave-one-out, an init-scale test and SwiGLU's partner. 69 runs of
   4000 steps, plus a step-cost pass on a quiet machine.
+- **The rupantara extraction issue** (bite 2a.7), filed in both repos
+  (`docs/development/issues/2026-12-12-rupantara-modern-block-forward-leaves.md` here). It lists the
+  five forward pieces in the order an import needs them, with their forms, signatures and layout, and
+  asks for descriptor fields in rupantara's 0.7.x, before its freeze. It also flags RoPE's pairing
+  (attn11 is interleaved; Hugging Face llama checkpoints are half-split) and llama's missing biases.
 
 ## [1.18.0] - 2026-12-12
 

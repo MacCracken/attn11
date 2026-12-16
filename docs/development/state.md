@@ -5,6 +5,17 @@
 
 ## Version
 
+**1.18.2** — *the modern block's forward re-folded onto rupantara 0.7.1 (2a.8)* (2026-12-15).
+- **What changed:** `[deps.rupantara]` 0.6.1 → 0.7.1. `rms_fwd`, `swiglu_fwd`, the attention gate
+  and RoPE's CPU forward call rupantara's `ru_rms_fwd`, `ru_swiglu_fwd`, `ru_attn_gate_fwd` and
+  `ru_rope_fwd`; every backward stays local. `sigmoid_fwd` is removed.
+- **Same results:** byte-identical to 1.18.1 with and without the modern flags (a 72-artifact golden
+  comparison; four mutants each caught in their own runs).
+- **Parity:** `test_rupantara_parity` holds rupantara 0.7's `ru_model_fwd` on an extended descriptor
+  to attn11's `model_forward` in 8 modern configurations, bit for bit.
+- **Suite:** **1453** on x86_64 and **1446** on aarch64 (+16). The issue
+  `issues/2026-12-12-rupantara-modern-block-forward-leaves.md` is resolved.
+
 **1.18.1** — *the untied head, and the modern block measured (X050–X052)* (2026-12-12).
 - **What changed:** `--untied-head`, a separate V × C output projection after the final norm
   (v9 bit 4; MTP's aux heads use it too). It is under the same scope as the other four flags.
@@ -1559,7 +1570,8 @@ flags too: `--lr`/`--min-lr`/`--warmup`/`--clip`/`--seed` (defaults unchanged, b
 
 ## Tests
 
-- `tests/attn11.tcyr` — **1437 checks** on x86_64, 1430 on aarch64 (1.18.1: +47 for the untied head;
+- `tests/attn11.tcyr` — **1453 checks** on x86_64, 1446 on aarch64 (1.18.2: +16 for the modern
+  rupantara parity; 1437 / 1430 at 1.18.1, +47 for the untied head;
   1390 / 1383 at 1.18.0, +208 for the modern block — RMSNorm, QK-norm, the attention gate and SwiGLU;
   1182 / 1175 at 1.17.1, +25 for Lion,
   schedule-free and init; 1157 / 1150 at 1.17.0, +18 for Muon;
@@ -1679,11 +1691,12 @@ Direct (declared in `cyrius.cyml`):
 - **[rosnet](https://github.com/MacCracken/rosnet) 1.4.1** — tensor storage +
   BLAS-1 + dense matmul/gradient + conv; plus the `[lib.gpu]` profile
   (`dist/rosnet-gpu.cyr`, the whole GPU backend since 1.10.0)
-- **[rupantara](https://github.com/MacCracken/rupantara) 0.6.1** (1.15.3;
+- **[rupantara](https://github.com/MacCracken/rupantara) 0.7.1** (1.18.2; 0.6.1 from 1.15.3,
   0.5.3 through 1.15.2) — the `ru_*` forward leaf ops attn11 delegates its CPU
   forward bodies to (git+tag; the old `../rupantara` path override is gone). Since
   0.6.1 the dense-MLP training forward runs `ru_gelu_fwd_t`, whose tanh the backward
-  reuses (`gelu_bwd_t`).
+  reuses (`gelu_bwd_t`). Since 1.18.2 the modern block's forward runs `ru_rms_fwd`,
+  `ru_swiglu_fwd`, `ru_attn_gate_fwd` and `ru_rope_fwd`.
 - **[hisab](https://github.com/MacCracken/hisab) 3.4.1** — `num_fft` for the
   hearing lane's STFT frontend (x86_64-gated)
 
@@ -1695,9 +1708,10 @@ _None yet._
 
 ## Next
 
-**As of 1.18.1:** the live work is roadmap **#2a, the modern block** — its five flags are shipped
-and measured (X050–X052); left is a rupantara issue listing the forward pieces to extract (2a.7).
-After that comes #1's remainder (schedule shape, batch size).
+**As of 1.18.2:** roadmap **#2a, the modern block**, is complete — five flags shipped and measured
+(X050–X052), and its forward re-folded onto rupantara 0.7.1's leaves (2a.8), which resolves
+`issues/2026-12-12-rupantara-modern-block-forward-leaves.md`. Next is #1's remainder (schedule shape,
+batch size).
 The text below is the record as of the 1.5 era.
 
 See [`roadmap.md`](roadmap.md). **Shipped: v1.0.0 (clean cut) → v1.1.0
