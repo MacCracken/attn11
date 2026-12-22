@@ -1,5 +1,8 @@
 # cyrius: `f64_sin` / `f64_cos` have no aarch64 polyfill — trig-consuming code is x86-only
 
+**Status:** 🟢 **RESOLVED** (2026-12-21). cyrius 6.4.16 shipped aarch64 `f64_sin` / `f64_cos`. attn11's
+gate is removed: the hearing suite, `--hearing-fd` (23/23) and `--hearing` pass under qemu-aarch64.
+
 **Filed:** 2026-07-07 (by an attn11 consumer — the 1.14.0 hearing lane)
 **Toolchain:** cycc 6.4.14 (also reproduces at the 6.2.29 CI pin)
 **Severity:** language/stdlib gap — arch parity. `f64_exp` / `f64_ln` / `f64_log2`

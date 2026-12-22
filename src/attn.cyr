@@ -180,9 +180,9 @@ fn attn_core_fwd(Qc, Kc, Vc, Pc, concat, T, C, nh, nkv): i64 {
 # model_config_ok). The angle depends on (position, k, hd) only, not the head
 # index, so all heads share it.
 #
-# PORTABLE TRIG: f64_sin/f64_cos are x86-only builtins (aarch64 has no native
-# trig and v5.6.0 doesn't polyfill it, like the inverse-trig family — ganita
-# note). We never need a general sin/cos: θ_k = base^(-2k/hd) ∈ (0, 1] rad and
+# PORTABLE TRIG: f64_sin/f64_cos were x86-only when this was written (aarch64 has
+# had them since cyrius 6.4.16); RoPE keeps its own, whose bits are pinned
+# (docs/architecture/005). We never need a general sin/cos: θ_k = base^(-2k/hd) ∈ (0, 1] rad and
 # the multiplier m is an integer, so (1) cos θ_k / sin θ_k come from a Maclaurin
 # series with NO range reduction (θ ≤ 1), then (2) (cos mθ, sin mθ) =
 # (cos θ + i sin θ)^m by binary exponentiation. Pure f64 add/mul/div + f64_sqrt

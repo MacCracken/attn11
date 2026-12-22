@@ -1,5 +1,9 @@
 # 005 — RoPE's portable trigonometry (no native sin/cos)
 
+> **Since cyrius 6.4.16 aarch64 has `f64_sin` / `f64_cos`**, and the hearing lane uses them on both
+> targets. RoPE keeps the helpers below: its bits are pinned against rupantara's `ru_rope_fwd` and the
+> GPU table, and another sine would move them.
+
 **What's true**: coupled RoPE (`--pos-kind rope`, 1.2.2) needs `cos`/`sin` of
 rotation angles, but `f64_sin`/`f64_cos` are **x86-only compiler builtins** on
 this toolchain — aarch64 has no native trig and v5.6.0 does not polyfill it (the
@@ -53,9 +57,9 @@ bit-exact; the relative-position invariance holds to rounding).
 
 ## What this forbids / constrains
 
-- **Do not** reach for `f64_sin`/`f64_cos` in any code that must build on
-  aarch64 — the build hard-errors (`f64_cos is x86-only`). Use the
-  `_rope_*` helpers, or extend them.
+- **Do not** swap `f64_sin`/`f64_cos` into RoPE: its rotations would stop matching
+  rupantara's and the GPU's bit for bit. Use the `_rope_*` helpers, or extend them.
+  (Before cyrius 6.4.16 the builtins did not compile on aarch64 at all.)
 - **Do not** switch the position power to a per-row recurrence
   (`rot(m) = rot(m-1)·step`) for speed: it accumulates rounding differently from
   the direct power, so the cached single-row path (which computes `rot(pos)`

@@ -5,6 +5,13 @@
 
 ## Version
 
+**1.19.0** — *the hearing lane on aarch64, cyrius 6.7.24* (2026-12-21).
+- **What changed:** the hearing lane's x86_64 gate is gone (`[deps.hisab] target` and the
+  `#ifndef` guards). Pin 6.7.18 → 6.7.24, akshara 1.3.3, hisab 3.6.0.
+- **Proven:** `--hearing` and `--hearing-fd` pass under qemu-aarch64 (not on hardware); x86_64
+  checkpoints and stdout are byte-identical to 1.18.2's.
+- **Suite:** **1453** on x86_64 and on aarch64.
+
 **1.18.2** — *the modern block's forward re-folded onto rupantara 0.7.1 (2a.8)* (2026-12-15).
 - **What changed:** `[deps.rupantara]` 0.6.1 → 0.7.1. `rms_fwd`, `swiglu_fwd`, the attention gate
   and RoPE's CPU forward call rupantara's `ru_rms_fwd`, `ru_swiglu_fwd`, `ru_attn_gate_fwd` and
@@ -1066,7 +1073,7 @@ deterministic resume. 0.2.0: stacked layers, grad clipping, LR schedule.)
 
 ## Toolchain
 
-- **Cyrius pin**: `6.7.18` (in `cyrius.cyml [package].cyrius`) — see the 1.15.1, 1.15.0 + 1.14.4 notes
+- **Cyrius pin**: `6.7.24` (in `cyrius.cyml [package].cyrius`) — see the 1.15.1, 1.15.0 + 1.14.4 notes
   below; the history that follows is the 1.7.x-era trail. Bumped from 6.2.27
   in 1.7.4 (6.2.6 → 6.2.27 in 1.7.3, 6.2.5 → 6.2.6 in 1.7.2, 6.2.2 → 6.2.5 in 1.7.1) to
   realign with the fast-rolling installed cycc (`cyrius update` resyncs the gitignored `lib/`
@@ -1563,20 +1570,21 @@ flags too: `--lr`/`--min-lr`/`--warmup`/`--clip`/`--seed` (defaults unchanged, b
   mixers (forward, backward, single-row decode state)
 - `vision.cyr`, `hearing.cyr` — the modality lanes: a tiny CNN (rosnet conv2d) on
   synthetic shapes, and the same CNN behind a fixed Hann-STFT + mel frontend (hisab
-  `num_fft`; x86_64-only); forward + backward scratch is allocated once, by element
+  `num_fft`); forward + backward scratch is allocated once, by element
   count (1.15.2)
 - `test.cyr` — the `[build].test` entry (`cyrius.cyml`); delegates the unit suite to
   `tests/attn11.tcyr`
 
 ## Tests
 
-- `tests/attn11.tcyr` — **1453 checks** on x86_64, 1446 on aarch64 (1.18.2: +16 for the modern
+- `tests/attn11.tcyr` — **1453 checks** on x86_64 and on aarch64 (the hearing tests run there since
+  the 6.7.24 move; 1453 / 1446 at 1.18.2: +16 for the modern
   rupantara parity; 1437 / 1430 at 1.18.1, +47 for the untied head;
   1390 / 1383 at 1.18.0, +208 for the modern block — RMSNorm, QK-norm, the attention gate and SwiGLU;
   1182 / 1175 at 1.17.1, +25 for Lion,
   schedule-free and init; 1157 / 1150 at 1.17.0, +18 for Muon;
   1139 / 1132 at 1.16.0, +22 for the curriculum; 1117 / 1110 at 1.15.3, +12 for the GELU tanh cache; 1105 / 1098 at 1.15.2; the
-  x86-only hearing lane accounts for the difference): finite-difference gradient checks
+  hearing lane, x86-only until then, accounts for the difference): finite-difference gradient checks
   (every op incl. dropout; attention at head dims 6/8/10 and GQA/MQA at
   `nkv ∈ {1, 2, nh}` incl. `dWk`/`dWv`/`dbv`; the `|dbk| ≈ 0`
   softmax-shift-invariance pin; 2-layer full model at MHA and GQA), the **MLA
@@ -1679,11 +1687,11 @@ flags too: `--lr`/`--min-lr`/`--warmup`/`--clip`/`--seed` (defaults unchanged, b
 
 Direct (declared in `cyrius.cyml`):
 
-- stdlib (the 6.7.18 snapshot) — string, fmt, alloc, io, vec, str, syscalls,
+- stdlib (the 6.7.24 snapshot) — string, fmt, alloc, io, vec, str, syscalls,
   assert, bench, math, ganita, args, hashmap, tagged, fnptr, mmap, dynlib, sakshi,
-  thread, sankoch, **mabda** (the bundled GPU foundation, 4.2.0 at 6.7.18 — a
+  thread, sankoch, **mabda** (the bundled GPU foundation, 4.5.4 at 6.7.24 — a
   stdlib leaf since 1.14.4, no longer a `[deps.mabda]` git dep)
-- **[akshara](https://github.com/MacCracken/akshara) 1.3.1** (1.16.0; 1.1.3 through 1.15.3) —
+- **[akshara](https://github.com/MacCracken/akshara) 1.3.3** (1.3.1 from 1.16.0; 1.1.3 through 1.15.3) —
   corpus + byte/BPE tokenizer data layer (1.11.0 extraction); since 1.3.1 `stream_tok` fails loud on
   a shard id outside the installed vocabulary
 - **[tyche](https://github.com/MacCracken/tyche) 1.2.2** — deterministic
@@ -1697,8 +1705,8 @@ Direct (declared in `cyrius.cyml`):
   0.6.1 the dense-MLP training forward runs `ru_gelu_fwd_t`, whose tanh the backward
   reuses (`gelu_bwd_t`). Since 1.18.2 the modern block's forward runs `ru_rms_fwd`,
   `ru_swiglu_fwd`, `ru_attn_gate_fwd` and `ru_rope_fwd`.
-- **[hisab](https://github.com/MacCracken/hisab) 3.4.1** — `num_fft` for the
-  hearing lane's STFT frontend (x86_64-gated)
+- **[hisab](https://github.com/MacCracken/hisab) 3.6.0** — `num_fft` for the
+  hearing lane's STFT frontend, on every target
 
 All git deps are commit-pinned in `cyrius.lock`.
 
@@ -1708,7 +1716,7 @@ _None yet._
 
 ## Next
 
-**As of 1.18.2:** roadmap **#2a, the modern block**, is complete — five flags shipped and measured
+**As of 1.19.0:** roadmap **#2a, the modern block**, is complete — five flags shipped and measured
 (X050–X052), and its forward re-folded onto rupantara 0.7.1's leaves (2a.8), which resolves
 `issues/2026-12-12-rupantara-modern-block-forward-leaves.md`. Next is #1's remainder (schedule shape,
 batch size).

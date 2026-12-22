@@ -19,7 +19,7 @@ target*, not a different model.
   `dist/rosnet-gpu.cyr`) on top of **mabda** (`cyrius deps`). mabda's native SPIR-V→GFX9 f64 emitter is
   what runs the kernel: launcher-free, pure-Cyrius, no ROCm / Vulkan loader / vendor BLAS. mabda's
   symbols ship unresolved in the rosnet bundle. Since 1.14.4 they come from the **bundled** stdlib
-  `mabda` leaf (4.2.0 at cyrius 6.7.18, listed in `[deps] stdlib`; the old `[deps.mabda]` git dep is
+  `mabda` leaf (4.5.4 at cyrius 6.7.24, listed in `[deps] stdlib`; the old `[deps.mabda]` git dep is
   retired), which `dist/rosnet-gpu.cyr` also `include`s itself.
 
 No GPU? `--gpu` prints that no device was found and runs entirely on the CPU. Everything

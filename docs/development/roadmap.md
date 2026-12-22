@@ -13,7 +13,8 @@
 
 ## Where we are
 
-> **Current (2026-12-15): v1.18.2 — the modern block (#2a), measured and re-folded onto rupantara.**
+> **Current (2026-12-21): v1.19.0 — the hearing lane runs on aarch64, on cyrius 6.7.24.** Before it,
+> 1.18.x: the modern block (#2a), measured and re-folded onto rupantara.
 > All five flags shipped (1.18.0: `--norm rms`, `--qk-norm`, `--attn-gate`, `--mlp swiglu`; 1.18.1:
 > `--untied-head`) and were measured (X050–X052): the gate −1.1 % and the untied head −2.7 % alone,
 > all five −6.8 % under Adam and −3.4 % under Muon. #2a is complete. The rupantara extraction issue

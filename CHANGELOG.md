@@ -4,6 +4,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-21
+
+The hearing lane runs on aarch64, and the toolchain moves to cyrius 6.7.24.
+
+### Added
+
+- **The hearing lane on aarch64.** `--hearing`, `--hearing-fd` and the hearing tests were x86_64-only
+  since 1.14.0, because aarch64 had no sine or cosine. cyrius has had both since 6.4.16, so
+  `[deps.hisab]`'s `target = "x86_64"` and every `#ifndef CYRIUS_ARCH_AARCH64` around the lane are
+  gone. Checked under qemu-aarch64, not on hardware:
+  - the gradient check passes 23/23;
+  - `--hearing` passes as it does on x86_64: loss 1.6713 → 0.0000, held-out 1000/1000.
+
+### Changed
+
+- **Toolchain: cyrius `6.7.18` → `6.7.24`**, the last 6.7.x release (its bundled mabda is 4.5.4), with
+  **akshara 1.3.1 → 1.3.3** and **hisab 3.4.1 → 3.6.0**. `cyrius.lock` is regenerated.
+  - **x86_64 output is unchanged.** Checkpoints and stdout are byte-identical to 1.18.2's for the
+    default run, the modern block, RoPE with GQA, MLA and Muon, and so are `--hearing`'s output and
+    its features (10,240 compared).
+  - ⚠ **On aarch64 a trained model's last bits move.** cyrius 6.7.21 made aarch64's `f64_exp` more
+    accurate, and softmax calls it.
+
+### Tests
+
+- The suite is **1453** checks on aarch64 too (1446): it runs the hearing tests there now.
+
 ## [1.18.2] - 2026-12-15
 
 The modern block's forward re-folds onto rupantara (bite 2a.8), closing attn11's side of the
