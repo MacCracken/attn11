@@ -5,6 +5,12 @@
 
 ## Version
 
+**1.19.1** — *rupantara 1.0.0* (2026-12-21).
+- **What changed:** `[deps.rupantara]` 0.7.1 → 1.0.0, whose surface is frozen. No source change
+  beyond the version.
+- **Same results:** x86_64 checkpoints and stdout are byte-identical to 1.19.0's.
+- **Suite:** **1453** on x86_64 and on aarch64.
+
 **1.19.0** — *the hearing lane on aarch64, cyrius 6.7.24* (2026-12-21).
 - **What changed:** the hearing lane's x86_64 gate is gone (`[deps.hisab] target` and the
   `#ifndef` guards). Pin 6.7.18 → 6.7.24, akshara 1.3.3, hisab 3.6.0.
@@ -1699,7 +1705,7 @@ Direct (declared in `cyrius.cyml`):
 - **[rosnet](https://github.com/MacCracken/rosnet) 1.4.1** — tensor storage +
   BLAS-1 + dense matmul/gradient + conv; plus the `[lib.gpu]` profile
   (`dist/rosnet-gpu.cyr`, the whole GPU backend since 1.10.0)
-- **[rupantara](https://github.com/MacCracken/rupantara) 0.7.1** (1.18.2; 0.6.1 from 1.15.3,
+- **[rupantara](https://github.com/MacCracken/rupantara) 1.0.0** (1.19.1; 0.7.1 from 1.18.2, 0.6.1 from 1.15.3,
   0.5.3 through 1.15.2) — the `ru_*` forward leaf ops attn11 delegates its CPU
   forward bodies to (git+tag; the old `../rupantara` path override is gone). Since
   0.6.1 the dense-MLP training forward runs `ru_gelu_fwd_t`, whose tanh the backward
@@ -1716,7 +1722,7 @@ _None yet._
 
 ## Next
 
-**As of 1.19.0:** roadmap **#2a, the modern block**, is complete — five flags shipped and measured
+**As of 1.19.1:** roadmap **#2a, the modern block**, is complete — five flags shipped and measured
 (X050–X052), and its forward re-folded onto rupantara 0.7.1's leaves (2a.8), which resolves
 `issues/2026-12-12-rupantara-modern-block-forward-leaves.md`. Next is #1's remainder (schedule shape,
 batch size).

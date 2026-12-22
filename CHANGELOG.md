@@ -4,6 +4,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.19.1] - 2026-12-21
+
+### Changed
+
+- **`[deps.rupantara]` 0.7.1 → 1.0.0,** whose surface is frozen. The CPU leaves
+  attn11 calls are unchanged, and `linear_fwd_gpu` (the AGNOS build) only has internal names changed,
+  so there is no source change beyond the version. `cyrius.lock` is re-pinned.
+  - **x86_64 output is unchanged:** checkpoints and stdout are byte-identical to 1.19.0's.
+  - `test_rupantara_parity` holds rupantara 1.0.0's forward to attn11's `model_forward`, bit for bit.
+
 ## [1.19.0] - 2026-12-21
 
 The hearing lane runs on aarch64, and the toolchain moves to cyrius 6.7.24.

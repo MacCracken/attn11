@@ -13,12 +13,12 @@
 
 ## Where we are
 
-> **Current (2026-12-21): v1.19.0 — the hearing lane runs on aarch64, on cyrius 6.7.24.** Before it,
-> 1.18.x: the modern block (#2a), measured and re-folded onto rupantara.
+> **Current (2026-12-21): v1.19.1 — on rupantara 1.0.0, output unchanged.** Before it, 1.19.0: the hearing
+> lane runs on aarch64, on cyrius 6.7.24. Before that, 1.18.x: the modern block (#2a), measured and re-folded onto rupantara.
 > All five flags shipped (1.18.0: `--norm rms`, `--qk-norm`, `--attn-gate`, `--mlp swiglu`; 1.18.1:
 > `--untied-head`) and were measured (X050–X052): the gate −1.1 % and the untied head −2.7 % alone,
 > all five −6.8 % under Adam and −3.4 % under Muon. #2a is complete. The rupantara extraction issue
-> was filed in both repos (2a.7), and **since 1.18.2 (2a.8) the modern forward runs rupantara 0.7.1's
+> was filed in both repos (2a.7), and **since 1.18.2 (2a.8) the modern forward runs rupantara's
 > leaves**, byte-identical to 1.18.1. `test_rupantara_parity` holds rupantara's model entries to
 > attn11's `model_forward` in 8 modern configurations. Next: #1's remainder (schedule shape, batch
 > size). The operator moved #2a ahead of it (2026-12-12). The 1.17.1 status follows.

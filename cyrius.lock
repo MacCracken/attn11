@@ -1,7 +1,7 @@
 commit	ee0c895888539c31e13722f5937ba92528fa830f	akshara	https://github.com/MacCracken/akshara	1.3.3
 commit	4b40cacf67983dd81f7924e778f89d68f6d5d1ac	hisab	https://github.com/MacCracken/hisab	3.6.0
 commit	af2bb1a98f31d6447ff2ea4b937dcb92acc543cb	rosnet	https://github.com/MacCracken/rosnet	1.4.1
-commit	11d90c3a29fd53e399a211a7777efff5ee6a30ee	rupantara	https://github.com/MacCracken/rupantara	0.7.1
+commit	2358884811d18d2f938cc479be770ff9f61317b6	rupantara	https://github.com/MacCracken/rupantara	1.0.0
 commit	cdb74e281920da6130bd48f1de37d9b150ab0d3d	tyche	https://github.com/MacCracken/tyche	1.2.2
 a8a2d74e7a85e01e27f9eae0ed7bff76f30a895c9a57ded77e804f38b460568c  lib/akshara.cyr
 fa27785c5bd852b58a8194d8270d66595668fb48ef31ed9e5bdca903f6e3e474  lib/alloc.cyr
@@ -36,7 +36,7 @@ f7a1e1c439d65f16083216151eeea6fb0a69069ef2c1d622dac9a1723e3bc17b  lib/io.cyr
 e66e0d3c1886cfc2b56551f8a7530a7a88647e3d0bc787c56974420259d903af  lib/result.cyr
 01fc8a54757800720be3c4bf8e5681339df21cb54a0e1c656388bbea77b38c21  lib/rosnet-gpu.cyr
 a63f3ba43ba853740ca15a36b6d70768ec0c2f7e98ab8f67a30b28fc8bf1390e  lib/rosnet.cyr
-56dd982c84c114875cd3a59cc27a0bd033801448ef18ef71e0c06f71071e9841  lib/rupantara.cyr
+3bb699b2a6b447533bccadd31d25b80df6b4765b6c20cb79d526a79e4fda98c9  lib/rupantara.cyr
 55e87116852324fb2d01db9d3b557f6576225959b3762a8d19f1a6e20c108ca5  lib/sakshi.cyr
 532c80abafb76c71b11dd8f2e8b35f1d801566d563f8d9f6720f44b36a514476  lib/sankoch.cyr
 c0664f69cd1f5b04c4b971e6a3f9ecb0e74ec1fd9be2849d1c1aae57c4095d11  lib/simd.cyr
