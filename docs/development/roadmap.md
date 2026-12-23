@@ -103,7 +103,7 @@ M19 below). The arc unblocked B4 (the GPU competitor row). This file is the plan
 > **Beyond attn11's own tracks — the ecosystem ML-paradigm map.** The wider
 > sovereign-ML horizon (the *other* generative paradigms that come online as
 > their own references, with attn11 kept scoped to the Transformer) is mapped in
-> agnosticos [`docs/development/planning/generative-paradigms.md`](https://github.com/MacCracken/agnosticos/blob/main/docs/development/planning/generative-paradigms.md)
+> `docs/development/planning/generative-paradigms.md` in the maintainer's agnosticos checkout (not on GitHub)
 > — the GPT-lineage type references (Autoregressive/recurrence, Pre-Trained/import+LoRA,
 > Generative/diffusion) + the *Beyond* watch (Griffin, Titans) + a **Further
 > Horizons** research-watch. **Standouts most adjacent to attn11's proven core:**
@@ -820,6 +820,12 @@ bit-identical to the batch forward, the suite green, the golden dump identical, 
 - Reuse the i64/f64 thesis on a new modality: predict the next *scale* (vs next token) —
   the shared-trunk / multi-prediction shape the MTP heads dry-ran. Ecosystem statement:
   "the sovereign stack does images." Needs a new corpus/eval harness; largest scope here.
+
+## Cross-attention — open, not started
+
+It is on the ML/AI arc plan as attn11's, and no milestone above covers it. Nothing blocks it. Its design (what it is
+for, what it builds on, where it comes in the order) is `docs/development/planning/multimodal-substrate.md` in the
+maintainer's agnosticos checkout. agnosticos keeps that folder out of git, so GitHub does not have the file.
 
 ## Competitor benchmarking (B-series)
 
