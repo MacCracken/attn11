@@ -744,3 +744,22 @@ DCE binary's 1000-step runs, 3 interleaved pairs, medians, startup (2.3 s) subtr
   and Muon's 4000 steps 2.70234 (−3.26 %, X046).
 - **Muon's runs varied more** (66.5–73.4 s across pairs), which suggests sensitivity to the other load
   on the power-limited APU rather than to the code.
+
+## rosnet 1.5.0 and hisab 3.6.1 (1.19.2): vision −45 %, hearing −40 %, same bits
+
+Old and new side by side, six runs at a time, on a Ryzen 7 5800H (2026-12-30). Checkpoints and stdout are byte-identical in all
+22 runs. Instructions do not depend on what else the machine does; times do.
+
+| Run | instructions, G | processor time, s |
+|---|---:|---:|
+| `--vision` | 308.5 → 139.6 | 31.6 → 17.5 |
+| `--hearing` | 525.9 → 302.7 | 62.0 → 37.2 |
+| `--d-model 192 --heads 4 --ctx 48 --steps 15` | 475.1 → 356.8 | 41.4 → 35.4 |
+| `--d-model 70 --heads 7 --ctx 33 --steps 60` | 243.8 → 209.6 | 23.9 → 22.2 |
+| `--preset --steps 25` | 228.4 → 190.0 | 25.7 → 21.8 |
+| default, 60 steps | 32.8 → 29.5 | 2.6 → 2.5 |
+| `--experts 4`, 60 steps | 60.9 → 59.9 | 5.5 → 5.7 |
+
+Vision and hearing gain from strided convolutions across the channels (rosnet 1.4.3), hearing also from the FFT (hisab 3.6.1). The
+transformer gains from `linear_bwd`'s input gradient (rosnet 1.4.4), which needs 8 rows or more: with experts a matrix
+sees fewer, so that run hardly moves.

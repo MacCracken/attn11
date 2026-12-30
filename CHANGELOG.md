@@ -4,6 +4,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.19.2] - 2026-12-30
+
+Faster libraries, the same output. `--vision` takes 55 % of its time and `--hearing` 60 %.
+
+### Changed
+
+- **`[deps.rosnet]` 1.4.1 → 1.5.0 and `[deps.hisab]` 3.6.0 → 3.6.1.** rosnet runs convolutions across the channels and
+  computes `linear_bwd`'s input gradient for 64 inputs at once; hisab's FFT forms each twiddle once a stage. Both keep every
+  bit. `[deps.tyche]` 1.2.2 → 1.2.3 and `[deps.akshara]` 1.3.3 → 1.3.4 differ in their version line only. There is no source
+  change beyond the version.
+- **The output is unchanged:** checkpoints and stdout are byte-identical to 1.19.1's in 22 runs, over every attention kind,
+  positions, experts, multi-token prediction, the four optimizers, ternary, diffusion, the modern block, BPE with `--eval`,
+  `--vision` and `--hearing`.
+- **Processor time**, old and new side by side on a Ryzen 7 5800H, six runs at a time:
+
+  | Run | 1.19.1 | 1.19.2 | instructions |
+  |---|---:|---:|---:|
+  | `--vision` | 31.6 s | 17.5 s | −55 % |
+  | `--hearing` | 62.0 s | 37.2 s | −42 % |
+  | `--d-model 192 --ctx 48`, 15 steps | 41.4 s | 35.4 s | −25 % |
+  | `--preset`, 25 steps | 25.7 s | 21.8 s | −17 % |
+  | the default model, 60 steps | 2.6 s | 2.5 s | −10 % |
+
+### Fixed
+
+- **A build no longer warns `duplicate fn 'f64_is_finite'`,** and `cyrius build --strict` works. rosnet 1.5.0 takes that function
+  from the stdlib.
+
 ## [1.19.1] - 2026-12-21
 
 ### Changed

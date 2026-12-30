@@ -5,6 +5,13 @@
 
 ## Version
 
+**1.19.2** — *faster libraries, the same output* (2026-12-30).
+- **What changed:** `[deps.rosnet]` 1.4.1 → 1.5.0, `[deps.hisab]` 3.6.0 → 3.6.1, `[deps.tyche]` 1.2.3 and
+  `[deps.akshara]` 1.3.4. No source change beyond the version.
+- **Same results:** checkpoints and stdout are byte-identical to 1.19.1's in 22 runs.
+- **Faster:** `--vision` takes 55 % of its processor time, `--hearing` 60 %, a wide model's steps 86 %.
+- **Suite:** **1453** on x86_64 and on aarch64.
+
 **1.19.1** — *rupantara 1.0.0* (2026-12-21).
 - **What changed:** `[deps.rupantara]` 0.7.1 → 1.0.0, whose surface is frozen. No source change
   beyond the version.
@@ -1697,12 +1704,12 @@ Direct (declared in `cyrius.cyml`):
   assert, bench, math, ganita, args, hashmap, tagged, fnptr, mmap, dynlib, sakshi,
   thread, sankoch, **mabda** (the bundled GPU foundation, 4.5.4 at 6.7.24 — a
   stdlib leaf since 1.14.4, no longer a `[deps.mabda]` git dep)
-- **[akshara](https://github.com/MacCracken/akshara) 1.3.3** (1.3.1 from 1.16.0; 1.1.3 through 1.15.3) —
+- **[akshara](https://github.com/MacCracken/akshara) 1.3.4** (1.3.1 from 1.16.0; 1.1.3 through 1.15.3) —
   corpus + byte/BPE tokenizer data layer (1.11.0 extraction); since 1.3.1 `stream_tok` fails loud on
   a shard id outside the installed vocabulary
-- **[tyche](https://github.com/MacCracken/tyche) 1.2.2** — deterministic
+- **[tyche](https://github.com/MacCracken/tyche) 1.2.3** — deterministic
   statistical PRNG (`rng_seed`/`rng_u64`/`rng_uniform`/`rng_normal`)
-- **[rosnet](https://github.com/MacCracken/rosnet) 1.4.1** — tensor storage +
+- **[rosnet](https://github.com/MacCracken/rosnet) 1.5.0** — tensor storage +
   BLAS-1 + dense matmul/gradient + conv; plus the `[lib.gpu]` profile
   (`dist/rosnet-gpu.cyr`, the whole GPU backend since 1.10.0)
 - **[rupantara](https://github.com/MacCracken/rupantara) 1.0.0** (1.19.1; 0.7.1 from 1.18.2, 0.6.1 from 1.15.3,
@@ -1711,7 +1718,7 @@ Direct (declared in `cyrius.cyml`):
   0.6.1 the dense-MLP training forward runs `ru_gelu_fwd_t`, whose tanh the backward
   reuses (`gelu_bwd_t`). Since 1.18.2 the modern block's forward runs `ru_rms_fwd`,
   `ru_swiglu_fwd`, `ru_attn_gate_fwd` and `ru_rope_fwd`.
-- **[hisab](https://github.com/MacCracken/hisab) 3.6.0** — `num_fft` for the
+- **[hisab](https://github.com/MacCracken/hisab) 3.6.1** — `num_fft` for the
   hearing lane's STFT frontend, on every target
 
 All git deps are commit-pinned in `cyrius.lock`.
@@ -1722,7 +1729,7 @@ _None yet._
 
 ## Next
 
-**As of 1.19.1:** roadmap **#2a, the modern block**, is complete — five flags shipped and measured
+**As of 1.19.2:** roadmap **#2a, the modern block**, is complete — five flags shipped and measured
 (X050–X052), and its forward re-folded onto rupantara 0.7.1's leaves (2a.8), which resolves
 `issues/2026-12-12-rupantara-modern-block-forward-leaves.md`. Next is #1's remainder (schedule shape,
 batch size).
